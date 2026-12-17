@@ -1,0 +1,9 @@
+# Godot cache / imports
+.godot/
+*.tmp
+# test screenshots
+shots/
+# local AI run logs (contain machine paths)
+assets/codex_*_run.log
+assets/codex_run.log
+.DS_Store
