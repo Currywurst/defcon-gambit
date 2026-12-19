@@ -16,6 +16,13 @@ func _initialize() -> void:
 	B.opponent_joined.connect(func(c): print("B joined as ", c))
 	A.opponent_state.connect(func(m, r): print("A got ", m))
 	B.opponent_state.connect(func(m, r): print("B got ", m))
+	var url := OS.get_environment("URL")
+	if url != "":
+		for n in [A, B]:
+			n.use_custom = true
+			n.custom_url = url
+			n.custom_user = OS.get_environment("MUSER")
+			n.custom_pass = OS.get_environment("MPASS")
 	_run()
 
 func _run() -> void:
@@ -24,10 +31,11 @@ func _run() -> void:
 	var t0 := Time.get_ticks_msec()
 	while A.code == "" or not A.connected:
 		await create_timer(0.2).timeout
-		if Time.get_ticks_msec() - t0 > 30000:
+		if Time.get_ticks_msec() - t0 > 15000:
 			print("FAIL host connect"); quit(1); return
 	print("host on broker ", A._broker, " code ", Net.pretty(A.code))
-	B.join(Net.pretty(A.code).to_lower())
+	var je: String = B.join(Net.pretty(A.code).to_lower())
+	if je != "": print("JOIN ERROR ", je)
 	while B.my_color == "" or A.opp_id == "":
 		await create_timer(0.2).timeout
 		if Time.get_ticks_msec() - t0 > 45000:

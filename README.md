@@ -62,6 +62,35 @@ Schachzüge laufen. Jedes Spiel prüft die Züge des Gegners nach den Schachrege
 Verbindung ab, verbindet es sich neu und holt den Stand nach. Im Online-Duell sind Tipp und
 Zugrücknahme abgeschaltet.
 
+### Eigener MQTT-Server
+
+Wer die öffentlichen Relais nicht nutzen möchte, trägt unter **EINSTELLUNGEN → ONLINE-SERVER →
+EIGENER MQTT-SERVER** die Adresse eines eigenen Servers ein, z. B. eines Mosquitto im Heimnetz
+oder auf einem gemieteten Server. Beide Spieler tragen denselben Server ein; Codes für einen
+eigenen Server beginnen mit **X**. Mit **VERBINDUNG TESTEN** lässt sich die Einstellung prüfen.
+
+| Adresse | Verbindung |
+|---|---|
+| `mqtt://host:1883` | Standard-MQTT über TCP (z. B. Mosquitto in der Grundeinstellung) |
+| `mqtts://host:8883` | Standard-MQTT mit TLS-Verschlüsselung |
+| `ws://host:8080/mqtt` | MQTT über WebSocket |
+| `wss://host:8884/mqtt` | MQTT über WebSocket mit TLS |
+
+Benutzername und Passwort sind optional. Das Passwort wird unverschlüsselt in den
+Spieleinstellungen auf dem eigenen Rechner gespeichert.
+
+## Einstellungen
+
+![Einstellungen](docs/screenshots/einstellungen.jpg)
+
+- **Ansicht:** 3D oder **2D von oben** (klassisches Brett, Kämpfe werden übersprungen).
+  Umschalten jederzeit mit der Taste **V** oder dem Knopf **2D / 3D**.
+- **Brett drehen:** Bei *Zwei Spieler* dreht sich das Brett zur Seite, die am Zug ist, oder bleibt stehen.
+- **Kämpfe:** kinoreif, schnell oder aus.
+- **Online-Server:** öffentliches Relais oder eigener MQTT-Server.
+
+![2D-Brett mit Zugpfeil](docs/screenshots/brett-2d.jpg)
+
 ## Schachschule
 
 | | |
@@ -83,6 +112,7 @@ Zugrücknahme abgeschaltet.
 | Mausrad / Pinch / + − | Zoom |
 | Leertaste (halten) | Kampfszene beschleunigen |
 | H | Tipp: bester Zug als Pfeil |
+| V | 2D- / 3D-Ansicht |
 | ⌫ | Zug zurück |
 | ESC | Menü |
 | F11 | Vollbild |
@@ -113,7 +143,12 @@ Aufbau:
 godot --headless --path . --script tests/perft.gd
 godot --headless --path . --script tests/lessons_test.gd
 godot --headless --path . --script tests/net_test.gd
+GAMES=300 godot --headless --path . --script tests/rules_vs_stockfish.gd
 ```
+
+`rules_vs_stockfish.gd` spielt Zufallspartien und vergleicht in jeder Stellung die erlaubten
+Züge mit Stockfish (zuletzt 67.830 Stellungen ohne Abweichung, inklusive Matt, Patt,
+Rochade, en passant und Umwandlung).
 
 ## Lizenzen
 

@@ -61,6 +61,14 @@ var suggest_text := ""
 var arrow_root: Node3D
 var _arrow_shader: Shader
 
+# settings (user://settings.cfg)
+const SETTINGS_FILE := "user://settings.cfg"
+var settings := {"rotate": true, "view2d": false, "relay": "public", "url": "", "user": "", "pass": ""}
+var board2d: Control
+var arrow_sq := [-1, -1]
+var _font2d: Font
+var _glyphs_ok := true
+
 # online duel
 var net: Node
 var net_pending: Array = []
@@ -125,6 +133,7 @@ func _ready() -> void:
 		if online_status_lbl and is_instance_valid(online_status_lbl):
 			online_status_lbl.text = t)
 	net.opponent_joined.connect(_on_net_joined)
+	_load_settings()
 	net.opponent_state.connect(func(moves, resigned):
 		net_pending = moves
 		net_resigned = resigned
@@ -433,9 +442,14 @@ func _fmt_big(n: int) -> String:
 		return "%.0f Tsd" % (n / 1000.0)
 	return str(n)
 
+## Stockfish found a forced mate: say clearly that it is a *forecast*, not the end of the game.
+func _mate_txt() -> String:
+	var n := absi(eval_mate)
+	return "MATT ERZWINGBAR IN %d %s" % [n, "ZUG" if n == 1 else "ZÜGEN"]
+
 func _ana_eval_text() -> String:
 	if eval_mate != 0:
-		return "MATT IN %d" % absi(eval_mate)
+		return _mate_txt()
 	return "%+.2f" % (eval_cp / 100.0)
 
 func _update_screens() -> void:
@@ -489,7 +503,7 @@ func _update_screens() -> void:
 		bar += "█" if i < pos else "░"
 	var who := "AUSGEGLICHEN"
 	if eval_mate != 0:
-		who = "WEISS SETZT MATT" if eval_mate > 0 else "SCHWARZ SETZT MATT"
+		who = "WEISS KANN MATT ERZWINGEN" if eval_mate > 0 else "SCHWARZ KANN MATT ERZWINGEN"
 	elif absi(eval_cp) >= 40:
 		who = "VORTEIL WEISS" if eval_cp > 0 else "VORTEIL SCHWARZ"
 	t = "   %s\n\n" % _ana_eval_text()
@@ -586,6 +600,8 @@ func _dot(s: int, c: Color) -> void:
 	marks.add_child(mi)
 
 func _refresh_marks() -> void:
+	if board2d:
+		board2d.queue_redraw()
 	for c in marks.get_children():
 		c.queue_free()
 	for s in last_move:
@@ -693,6 +709,8 @@ func _unhandled_input(event: InputEvent) -> void:
 					_undo()
 				KEY_H:
 					_hint()
+				KEY_V:
+					_toggle_2d()
 	if event is InputEventKey and event.pressed:
 		# keyboard camera for laptops: +/- zoom, arrow keys orbit
 		match event.keycode:
@@ -730,7 +748,17 @@ func _click(screen: Vector2) -> void:
 		targets = []
 		_refresh_marks()
 		return
-	var sq := r * 8 + f
+	_click_square(r * 8 + f)
+
+## Selection / move logic shared by the 3D board and the 2D board.
+func _click_square(sq: int) -> void:
+	if not _human_turn() or menu_root.visible or modal_root.visible or promo_root.visible:
+		return
+	if sq < 0:
+		selected = -1
+		targets = []
+		_refresh_marks()
+		return
 	if selected >= 0:
 		var options := targets.filter(func(m): return m.to == sq)
 		if not options.is_empty():
@@ -821,7 +849,7 @@ func _execute(m: Dictionary) -> void:
 	last_move = []
 	_refresh_marks()
 	var did_cine := false
-	if vic != null and battle_mode != "off":
+	if vic != null and battle_mode != "off" and not settings.view2d:
 		did_cine = battle_mode == "full"
 		await _battle(att, vic)
 	elif vic != null:
@@ -889,8 +917,9 @@ func _next_turn() -> void:
 		_lesson_after_move()
 		return
 	if mode == "2p":
-		var target_yaw := 0.0 if logic.turn == "w" else PI
-		create_tween().tween_property(self, "yaw", target_yaw, 1.2).set_trans(Tween.TRANS_SINE)
+		if settings.rotate:
+			var target_yaw := 0.0 if logic.turn == "w" else PI
+			create_tween().tween_property(self, "yaw", target_yaw, 1.2).set_trans(Tween.TRANS_SINE)
 		if not lesson.is_empty():
 			_request_suggest()
 		elif engine.available and not engine.busy:
@@ -1262,9 +1291,12 @@ func _update_hud() -> void:
 		(cell.get_child(0) as Label).add_theme_color_override("font_color", Color("05080e") if on else Color(cc, 0.7))
 	var e := 0.0
 	var etxt := ""
-	if eval_mate != 0:
+	if logic.status() == "mate":
+		e = 1000.0 * (1.0 if logic.turn == "b" else -1.0)
+		etxt = "SCHACHMATT – PARTIE BEENDET"
+	elif eval_mate != 0:
 		e = 1000.0 * signf(eval_mate)
-		etxt = "MATT IN %d" % absi(eval_mate)
+		etxt = _mate_txt()
 	else:
 		e = clampf(float(eval_cp), -1000.0, 1000.0)
 		etxt = "%+.2f" % (eval_cp / 100.0)
@@ -1331,6 +1363,14 @@ func _build_hud() -> void:
 	hud.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	layer.add_child(hud)
 	_full(hud)
+
+	board2d = Control.new()
+	board2d.mouse_filter = Control.MOUSE_FILTER_STOP
+	hud.add_child(board2d)
+	_full(board2d)
+	board2d.draw.connect(_draw_2d)
+	board2d.gui_input.connect(_input_2d)
+	board2d.visible = false
 
 	var logo := VBoxContainer.new()
 	logo.position = Vector2(28, 20)
@@ -1427,7 +1467,7 @@ func _build_hud() -> void:
 	btns.columns = 2
 	btns.add_theme_constant_override("h_separation", 8)
 	btns.add_theme_constant_override("v_separation", 8)
-	for b in [["ZUG ZURÜCK", _undo], ["TIPP", _hint], ["DRAUFSICHT", _toggle_view], ["MENÜ", _show_menu]]:
+	for b in [["ZUG ZURÜCK", _undo], ["TIPP", _hint], ["2D / 3D", _toggle_2d], ["MENÜ", _show_menu]]:
 		var bt := UI.button(b[0], b[1])
 		bt.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		bt.custom_minimum_size.y = 40
@@ -1499,7 +1539,7 @@ func _build_hud() -> void:
 	mcc.add_child(mpanel)
 	menu_box = VBoxContainer.new()
 	menu_box.add_theme_constant_override("separation", 14)
-	menu_box.custom_minimum_size.x = 820
+	menu_box.custom_minimum_size.x = 1010
 	mpanel.add_child(menu_box)
 
 func _toggle_view() -> void:
@@ -1617,13 +1657,254 @@ func _show_menu() -> void:
 	var online := UI.button("ONLINE", _show_online)
 	online.custom_minimum_size = Vector2(130, 54)
 	row.add_child(online)
+	var sett := UI.button("EINSTELLUNGEN", _show_settings)
+	sett.custom_minimum_size = Vector2(180, 54)
+	row.add_child(sett)
 	var quit := UI.button("BEENDEN", func(): get_tree().quit())
 	quit.custom_minimum_size = Vector2(150, 54)
 	row.add_child(quit)
 	menu_box.add_child(row)
-	menu_box.add_child(UI.label("ESC Menü · F11 Vollbild · M Effekte an/aus", 15, UI.MUTED, "mono"))
+	menu_box.add_child(UI.label("ESC Menü · V 2D/3D · F11 Vollbild · M Effekte an/aus", 15, UI.MUTED, "mono"))
 	menu_root.visible = true
 	_update_hud()
+
+# ================================================================= settings
+
+func _load_settings() -> void:
+	var cf := ConfigFile.new()
+	if cf.load(SETTINGS_FILE) == OK:
+		for k in settings:
+			settings[k] = cf.get_value("settings", k, settings[k])
+	_apply_settings()
+
+func _save_settings() -> void:
+	var cf := ConfigFile.new()
+	for k in settings:
+		cf.set_value("settings", k, settings[k])
+	cf.save(SETTINGS_FILE)
+	_apply_settings()
+
+func _apply_settings() -> void:
+	net.use_custom = settings.relay == "custom" and str(settings.url).strip_edges() != ""
+	net.custom_url = str(settings.url).strip_edges()
+	net.custom_user = str(settings.user)
+	net.custom_pass = str(settings.pass)
+	if board2d:
+		board2d.visible = settings.view2d
+		board2d.queue_redraw()
+
+func _toggle_2d() -> void:
+	settings.view2d = not settings.view2d
+	_save_settings()
+	selected = -1
+	targets = []
+	_refresh_marks()
+
+func _show_settings() -> void:
+	_clear_menu(900)
+	_menu_title("EINSTELLUNGEN", UI.GOLD)
+	menu_box.add_child(_opt_row("ANSICHT", [["3D", "3d"], ["2D VON OBEN", "2d"]], "2d" if settings.view2d else "3d", func(x):
+		settings.view2d = x == "2d"
+		_save_settings()))
+	menu_box.add_child(_opt_row("BRETT DREHEN", [["AN", "on"], ["AUS", "off"]], "on" if settings.rotate else "off", func(x):
+		settings.rotate = x == "on"
+		_save_settings()))
+	var hint := UI.label("Brett drehen: Bei ZWEI SPIELER dreht sich das Brett zu der Seite, die am Zug ist.", 15, UI.MUTED)
+	hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	menu_box.add_child(hint)
+	menu_box.add_child(_opt_row("KÄMPFE", [["KINOREIF", "full"], ["SCHNELL", "short"], ["AUS", "off"]], battle_mode, func(x): battle_mode = x))
+	menu_box.add_child(UI.header("ONLINE-SERVER", UI.GOLD))
+	menu_box.add_child(_opt_row("SERVER", [["ÖFFENTLICHES RELAIS", "public"], ["EIGENER MQTT-SERVER", "custom"]], settings.relay, func(x):
+		settings.relay = x
+		_save_settings()
+		_show_settings()))
+	if settings.relay == "custom":
+		var fields := {}
+		for f in [["url", "ADRESSE", "z. B. mqtt://192.168.1.20:1883 oder wss://mqtt.example.org:8884/mqtt", false],
+				["user", "BENUTZER", "optional", false], ["pass", "PASSWORT", "optional", true]]:
+			var h := HBoxContainer.new()
+			h.add_theme_constant_override("separation", 8)
+			var l := UI.label(f[1], 16, UI.MUTED, "mono")
+			l.custom_minimum_size.x = 140
+			h.add_child(l)
+			var le := LineEdit.new()
+			le.text = str(settings[f[0]])
+			le.placeholder_text = f[2]
+			le.secret = f[3]
+			le.custom_minimum_size = Vector2(0, 42)
+			le.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+			le.add_theme_font_override("font", UI.font("mono"))
+			le.add_theme_font_size_override("font_size", 17)
+			h.add_child(le)
+			fields[f[0]] = le
+			menu_box.add_child(h)
+		var info := UI.label("Beide Spieler tragen denselben Server ein. Codes für einen eigenen Server beginnen mit X. Unterstützt: ws://, wss:// (WebSocket) sowie mqtt://, mqtts:// (Standard-MQTT, Port 1883/8883).", 15, UI.MUTED)
+		info.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		menu_box.add_child(info)
+		var res := UI.label("", 16, UI.TEAL, "mono")
+		res.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		var store := func() -> String:
+			for k in fields:
+				settings[k] = (fields[k] as LineEdit).text.strip_edges()
+			var e: String = Net.check_url(settings.url)
+			_save_settings()
+			return e
+		var brow := HBoxContainer.new()
+		brow.add_theme_constant_override("separation", 8)
+		var save := UI.button("SPEICHERN", func():
+			var e: String = store.call()
+			res.text = e if e != "" else "Gespeichert."
+			res.add_theme_color_override("font_color", UI.RED if e != "" else UI.TEAL))
+		save.custom_minimum_size = Vector2(170, 44)
+		brow.add_child(save)
+		var test := UI.button("VERBINDUNG TESTEN", func():
+			var e: String = store.call()
+			if e != "":
+				res.text = e
+				res.add_theme_color_override("font_color", UI.RED)
+				return
+			res.add_theme_color_override("font_color", UI.TEAL)
+			res.text = "Teste …"
+			res.text = await _test_server()
+			res.add_theme_color_override("font_color", UI.GREEN if res.text.begins_with("✓") else UI.RED), true)
+		test.custom_minimum_size = Vector2(240, 44)
+		brow.add_child(test)
+		menu_box.add_child(brow)
+		menu_box.add_child(res)
+	var row := HBoxContainer.new()
+	row.alignment = BoxContainer.ALIGNMENT_END
+	var back := UI.button("ZURÜCK", _show_menu)
+	back.custom_minimum_size = Vector2(170, 46)
+	row.add_child(back)
+	menu_box.add_child(row)
+	menu_root.visible = true
+
+## Connects to the configured private server once and reports the result.
+func _test_server() -> String:
+	var t = Net.new()
+	add_child(t)
+	t.use_custom = true
+	t.custom_url = net.custom_url
+	t.custom_user = net.custom_user
+	t.custom_pass = net.custom_pass
+	var last := [""]
+	t.status_changed.connect(func(x): last[0] = x)
+	t.host("w")
+	var t0 := Time.get_ticks_msec()
+	while not t.connected and Time.get_ticks_msec() - t0 < 10000:
+		await get_tree().create_timer(0.2).timeout
+		if str(last[0]).begins_with("Keine Verbindung"):
+			break
+	var ok: bool = t.connected
+	t.stop()
+	t.queue_free()
+	return "✓ Verbindung zum Server steht." if ok else "✗ " + (str(last[0]) if last[0] != "" else "Keine Antwort vom Server.")
+
+# ================================================================= 2D board (top view)
+
+const GLYPH2D := {"K": "♚", "Q": "♛", "R": "♜", "B": "♝", "N": "♞", "P": "♟"}
+const LETTER := {"K": "K", "Q": "D", "R": "T", "B": "L", "N": "S", "P": "B"}
+
+## Board geometry inside the 2D overlay: [origin, square size, flipped]
+func _geo2d() -> Array:
+	var w := board2d.size.x - 430.0   # keep the side panel free
+	var top := 240.0 if lesson_card and lesson_card.visible else 96.0
+	var h := board2d.size.y - top - 150.0
+	var sz := floorf(minf(w - 120.0, h) / 8.0)
+	var origin := Vector2(floorf((w - sz * 8.0) / 2.0) + 20.0, top + floorf((h - sz * 8.0) / 2.0))
+	return [origin, sz, _bottom_2d() == "b"]
+
+func _bottom_2d() -> String:
+	if mode == "2p" and lesson.is_empty():
+		return logic.turn if settings.rotate else "w"
+	return player_color
+
+func _sq_rect(sq: int, g: Array) -> Rect2:
+	var f := sq % 8
+	var r := sq / 8
+	var col := 7 - f if g[2] else f
+	var row := r if g[2] else 7 - r
+	return Rect2(g[0] + Vector2(col, row) * g[1], Vector2(g[1], g[1]))
+
+func _draw_2d() -> void:
+	var ci := board2d
+	var g := _geo2d()
+	var sz: float = g[1]
+	ci.draw_rect(Rect2(Vector2.ZERO, Vector2(board2d.size.x - 410.0, board2d.size.y)), Color(0.015, 0.025, 0.04, 0.97))
+	var frame := Rect2(g[0] - Vector2(10, 10), Vector2(sz * 8 + 20, sz * 8 + 20))
+	ci.draw_rect(frame, Color(0.05, 0.08, 0.11))
+	ci.draw_rect(frame, UI.TEAL_DIM, false, 2.0)
+	if _font2d == null:
+		var sf := SystemFont.new()
+		sf.font_names = PackedStringArray(["Apple Symbols", "Segoe UI Symbol", "DejaVu Sans", "Noto Sans Symbols2", "Noto Sans Symbols", "FreeSerif"])
+		_font2d = sf
+		_glyphs_ok = sf.has_char("♚".unicode_at(0))
+	var mono := UI.font("mono")
+	var check_sq: int = logic.king_sq(logic.turn) if logic.in_check(logic.turn) else -1
+	for sq in 64:
+		var rc := _sq_rect(sq, g)
+		var light: bool = (sq % 8 + sq / 8) % 2 == 1
+		var c := Color(0.76, 0.81, 0.86) if light else Color(0.25, 0.32, 0.41)
+		if sq in last_move:
+			c = c.lerp(Color(1.0, 0.72, 0.3), 0.45)
+		if sq == selected:
+			c = c.lerp(Color(0.3, 0.9, 1.0), 0.55)
+		if sq == check_sq:
+			c = c.lerp(Color(1.0, 0.15, 0.1), 0.65)
+		ci.draw_rect(rc, c)
+	# coordinates
+	for i in 8:
+		var fl := "abcdefgh"[7 - i if g[2] else i]
+		var rk := str(i + 1 if g[2] else 8 - i)
+		ci.draw_string(mono, g[0] + Vector2(i * sz + sz * 0.5 - 5, sz * 8 + 28), fl, HORIZONTAL_ALIGNMENT_LEFT, -1, 16, UI.MUTED)
+		ci.draw_string(mono, g[0] + Vector2(-26, i * sz + sz * 0.5 + 6), rk, HORIZONTAL_ALIGNMENT_LEFT, -1, 16, UI.MUTED)
+	# pieces
+	for sq in 64:
+		var p: String = logic.board[sq]
+		if p == "":
+			continue
+		var rc := _sq_rect(sq, g)
+		var white := p[0] == "w"
+		var fill := Color(0.97, 0.97, 0.94) if white else Color(0.09, 0.09, 0.11)
+		var edge := Color(0.08, 0.1, 0.13) if white else Color(1.0, 0.55, 0.25)
+		var txt: String = GLYPH2D[p[1]] if _glyphs_ok else LETTER[p[1]]
+		var fnt: Font = _font2d if _glyphs_ok else UI.font("title")
+		var fs := int(sz * (0.82 if _glyphs_ok else 0.6))
+		var ts := fnt.get_string_size(txt, HORIZONTAL_ALIGNMENT_LEFT, -1, fs)
+		var pos := rc.position + Vector2((sz - ts.x) / 2.0, (sz + fnt.get_ascent(fs) - fnt.get_descent(fs)) / 2.0)
+		ci.draw_string_outline(fnt, pos, txt, HORIZONTAL_ALIGNMENT_LEFT, -1, fs, maxi(3, int(sz * 0.06)), edge)
+		ci.draw_string(fnt, pos, txt, HORIZONTAL_ALIGNMENT_LEFT, -1, fs, fill)
+	# move targets
+	for m in targets:
+		var rc := _sq_rect(m.to, g)
+		if logic.board[m.to] != "" or m.get("ep", false):
+			ci.draw_arc(rc.get_center(), sz * 0.44, 0, TAU, 40, Color(1.0, 0.3, 0.2, 0.9), 4.0)
+		else:
+			ci.draw_circle(rc.get_center(), sz * 0.14, Color(0.2, 0.85, 1.0, 0.85))
+	# suggestion arrow
+	if arrow_sq[0] >= 0:
+		var a := _sq_rect(arrow_sq[0], g).get_center()
+		var b := _sq_rect(arrow_sq[1], g).get_center()
+		var dir := (b - a).normalized()
+		var side := Vector2(-dir.y, dir.x)
+		var col := Color(1.0, 0.78, 0.3, 0.85)
+		var tip := b - dir * sz * 0.12
+		var base := tip - dir * sz * 0.42
+		ci.draw_line(a + dir * sz * 0.2, base, col, sz * 0.16)
+		ci.draw_colored_polygon(PackedVector2Array([tip, base + side * sz * 0.26, base - side * sz * 0.26]), col)
+
+func _input_2d(ev: InputEvent) -> void:
+	if ev is InputEventMouseButton and ev.pressed and ev.button_index == MOUSE_BUTTON_LEFT:
+		var g := _geo2d()
+		var rel: Vector2 = (ev.position - g[0]) / g[1]
+		if rel.x < 0 or rel.y < 0 or rel.x >= 8 or rel.y >= 8:
+			_click_square(-1)
+			return
+		var col := int(rel.x)
+		var row := int(rel.y)
+		var f := 7 - col if g[2] else col
+		var r := row if g[2] else 7 - row
+		_click_square(r * 8 + f)
 
 # ================================================================= online duel
 
@@ -1645,6 +1926,8 @@ func _show_online() -> void:
 	_menu_title("ONLINE-DUELL", UI.TEAL)
 	menu_box.add_child(UI.label("Spiele gegen einen Menschen an einem anderen Rechner – ohne Server, ohne VPN, ohne Anmeldung. Einer erstellt ein Spiel und schickt den Code per SMS, WhatsApp oder Mail, der andere gibt ihn ein.", 18, UI.MUTED))
 	(menu_box.get_child(menu_box.get_child_count() - 1) as Label).autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	var srv := UI.label("Server: " + ("eigener MQTT-Server · " + str(settings.url) if settings.relay == "custom" and settings.url != "" else "öffentliches Relais (kostenlos)") + "   ·   ändern unter EINSTELLUNGEN", 15, UI.MUTED, "mono")
+	menu_box.add_child(srv)
 	menu_box.add_child(UI.header("SPIEL ERSTELLEN", UI.GOLD))
 	var pick := ["w"]
 	var crow := HBoxContainer.new()
@@ -1689,10 +1972,11 @@ func _show_online() -> void:
 	jrow.add_child(paste)
 	var err := UI.label("", 16, UI.RED)
 	var do_join := func():
-		if net.join(le.text):
+		var e: String = net.join(le.text)
+		if e == "":
 			_show_online_wait()
 		else:
-			err.text = "Das ist kein gültiger Code. Er hat 8 Zeichen, z. B. 3DV2-Q974."
+			err.text = e
 	le.text_submitted.connect(func(_t): do_join.call())
 	var join := UI.button("BEITRETEN", do_join, true)
 	join.custom_minimum_size = Vector2(170, 46)
@@ -1843,6 +2127,9 @@ void fragment() {
 """
 
 func _clear_arrow() -> void:
+	arrow_sq = [-1, -1]
+	if board2d:
+		board2d.queue_redraw()
 	for c in arrow_root.get_children():
 		c.queue_free()
 	suggest_text = ""
@@ -1850,6 +2137,7 @@ func _clear_arrow() -> void:
 ## a glowing, animated arrow lying on the board from square a to square b
 func _arrow(a: int, b: int, col := Color(1.0, 0.78, 0.3)) -> void:
 	_clear_arrow()
+	arrow_sq = [a, b]
 	var p0 := sq_pos(a)
 	var p1 := sq_pos(b)
 	var d := p1 - p0
@@ -2374,4 +2662,23 @@ func _autoshot() -> void:
 	yaw = 0.5
 	await wait(1.5)
 	_shot("5_select")
+	# settings screen (not saved) and the 2D board
+	var keep_settings := settings.duplicate()
+	settings.relay = "custom"
+	settings.url = "mqtt://192.168.1.20:1883"
+	_show_settings()
+	await wait(0.6)
+	_shot("10_settings")
+	menu_root.visible = false
+	settings = keep_settings
+	settings.view2d = true
+	_apply_settings()
+	await wait(0.5)
+	_shot("11_2d")
+	_arrow(logic.name_sq("d2"), logic.name_sq("d4"))
+	await wait(0.4)
+	_shot("12_2d_arrow")
+	_clear_arrow()
+	settings.view2d = false
+	_apply_settings()
 	get_tree().quit()

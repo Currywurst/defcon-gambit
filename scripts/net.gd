@@ -1,12 +1,14 @@
 extends Node
 ## Online play without a server of our own.
 ##
-## Both players meet on a free public MQTT relay (over secure WebSockets) under a
-## topic derived from an 8-character game code they exchange by SMS, chat etc.
-## Each side keeps its full move list as a *retained* message, so a player who
-## reconnects (or joins late) gets the current game state immediately.
+## Both players meet on an MQTT relay under a topic derived from an 8-character game
+## code they exchange by SMS, chat etc. By default a free public relay is used; in the
+## settings a private MQTT server can be entered instead (WebSocket or plain MQTT/TCP,
+## optional TLS and login). Each side keeps its full move list as a retained message
+## and republishes it regularly, so a player who reconnects gets the current state.
 ##
 ## Topics:  defcon-gambit/v1/<CODE>/host   {"id", "host_color"}
+##          defcon-gambit/v1/<CODE>/sync   {"id"}            (ask the other side for its state)
 ##          defcon-gambit/v1/<CODE>/w|b    {"id", "moves": [...uci], "resign"}
 
 signal status_changed(text: String)
@@ -14,7 +16,7 @@ signal opponent_joined(my_color: String)
 signal opponent_state(moves: Array, resigned: bool)
 signal opponent_presence(online: bool)
 
-## The first character of a game code selects the relay, so both players use the same one.
+## Public relays. The first character of a game code selects one, so both players use the same.
 ## Only chess moves travel through them; nothing personal is sent.
 const BROKERS := [
 	"wss://broker.emqx.io:8084/mqtt",
@@ -22,10 +24,17 @@ const BROKERS := [
 	"wss://broker.hivemq.com:8884/mqtt",
 ]
 const ALPHABET := "23456789ABCDEFGHJKMNPQRSTUVWXYZ"   # no 0/O, 1/I/L
+const CUSTOM_MARK := "X"   ## codes starting with X belong to a private server
+const CUSTOM := -1
 const TOPIC_ROOT := "defcon-gambit/v1/"
 const KEEPALIVE := 30
 
-var ws := WebSocketPeer.new()
+# private server (set from the settings screen)
+var use_custom := false
+var custom_url := ""
+var custom_user := ""
+var custom_pass := ""
+
 var code := ""
 var role := ""            ## "host" or "guest"
 var my_color := ""
@@ -43,7 +52,16 @@ var _last_state := {}
 var _connect_started := 0.0
 var _retry_at := 0.0
 var _republish_t := 0.0
-var _host_scan := false   ## host: try other relays until one connects
+var _host_scan := false   ## host: try other public relays until one connects
+var _sent_connect := false
+var _fail_reason := ""
+
+# transport: WebSocket or TCP (+TLS)
+var _ws: WebSocketPeer
+var _tcp: StreamPeerTCP
+var _tls: StreamPeerTLS
+var _tls_host := ""
+var _use_tls := false
 
 func _ready() -> void:
 	my_id = _rand_str(12)
@@ -56,28 +74,37 @@ func host(color: String, first_broker := 0) -> String:
 	stop()
 	role = "host"
 	my_color = color
-	_try_broker = first_broker
-	_host_scan = true
-	_new_code()
+	if use_custom and custom_url != "":
+		_broker = CUSTOM
+		_host_scan = false
+		code = CUSTOM_MARK + _rand_str(7)
+	else:
+		_try_broker = first_broker
+		_host_scan = true
+		_new_code()
 	active = true
 	_open()
 	return pretty(code)
 
-## Guest: join with a code typed or pasted by the player. Returns false if malformed.
-func join(raw: String) -> bool:
+## Guest: join with a code typed or pasted by the player. Returns "" or an error text.
+func join(raw: String) -> String:
 	var c := normalize(raw)
-	if c.length() != 8 or ALPHABET.find(c[0]) < 0 or ALPHABET.find(c[0]) >= BROKERS.size():
-		return false
+	if c.length() != 8:
+		return "Das ist kein gültiger Code. Er hat 8 Zeichen, z. B. 3DV2-Q974."
+	var b := CUSTOM if c[0] == CUSTOM_MARK else ALPHABET.find(c[0])
+	if b == CUSTOM and custom_url == "":
+		return "Dieser Code gehört zu einem eigenen MQTT-Server. Trage dessen Adresse unter EINSTELLUNGEN ein."
+	if b != CUSTOM and (b < 0 or b >= BROKERS.size()):
+		return "Das ist kein gültiger Code."
 	stop()
 	role = "guest"
 	code = c
-	_broker = ALPHABET.find(c[0])
-	_try_broker = _broker
+	_broker = b
 	_host_scan = false
 	my_color = ""
 	active = true
 	_open()
-	return true
+	return ""
 
 func send_moves(moves: Array, resigned := false) -> void:
 	if my_color == "":
@@ -93,20 +120,18 @@ func stop() -> void:
 		if my_color != "":
 			_publish(_topic(my_color), "", true)
 		_send(PackedByteArray([0xE0, 0x00]))  # DISCONNECT
-	if ws.get_ready_state() != WebSocketPeer.STATE_CLOSED:
-		ws.close()
+	_close()
 	active = false
 	connected = false
 	opp_id = ""
 	_last_state = {}
 	_opp_online = false
+	_retry_at = 0.0
 	_rx.clear()
 
 static func normalize(raw: String) -> String:
 	var out := ""
 	for ch in raw.to_upper():
-		if ch == "O":
-			ch = "0"
 		if ALPHABET.contains(ch):
 			out += ch
 	return out
@@ -114,8 +139,21 @@ static func normalize(raw: String) -> String:
 static func pretty(c: String) -> String:
 	return c.substr(0, 4) + "-" + c.substr(4) if c.length() == 8 else c
 
+## Checks an address typed into the settings. Returns "" or an error text.
+static func check_url(u: String) -> String:
+	u = u.strip_edges()
+	if u == "":
+		return "Bitte eine Adresse eintragen."
+	for s in ["ws://", "wss://", "mqtt://", "mqtts://"]:
+		if u.begins_with(s) and u.length() > s.length():
+			return ""
+	return "Die Adresse muss mit ws://, wss://, mqtt:// oder mqtts:// beginnen."
+
 func opponent_online() -> bool:
 	return _opp_online
+
+func server_name() -> String:
+	return "dem eigenen Server" if _broker == CUSTOM else "Relais %d" % (_broker + 1)
 
 # ---------------------------------------------------------------- connection
 
@@ -123,22 +161,110 @@ func _new_code() -> void:
 	code = ALPHABET[_try_broker] + _rand_str(7)
 	_broker = _try_broker
 
+func _url() -> String:
+	return custom_url.strip_edges() if _broker == CUSTOM else BROKERS[_broker]
+
 func _open() -> void:
-	ws = WebSocketPeer.new()
-	ws.supported_protocols = PackedStringArray(["mqtt"])
-	ws.inbound_buffer_size = 1 << 18
+	_close()
 	_rx.clear()
 	connected = false
+	_sent_connect = false
 	_connect_started = _now()
-	var err := ws.connect_to_url(BROKERS[_broker])
-	status_changed.emit("Verbinde mit Relais %d …" % (_broker + 1))
+	var url := _url()
+	status_changed.emit("Verbinde mit %s …" % server_name())
+	var err := OK
+	if url.begins_with("ws"):
+		_ws = WebSocketPeer.new()
+		_ws.supported_protocols = PackedStringArray(["mqtt"])
+		_ws.inbound_buffer_size = 1 << 18
+		err = _ws.connect_to_url(url)
+	else:
+		# mqtt://host[:port] or mqtts://host[:port]
+		_use_tls = url.begins_with("mqtts://")
+		var rest := url.substr(8 if _use_tls else 7).get_slice("/", 0)
+		var host_name := rest
+		var port := 8883 if _use_tls else 1883
+		if ":" in rest:
+			host_name = rest.get_slice(":", 0)
+			port = int(rest.get_slice(":", 1))
+		_tls_host = host_name
+		_tcp = StreamPeerTCP.new()
+		err = _tcp.connect_to_host(host_name, port)
 	if err != OK:
+		_fail_reason = "Adresse ungültig oder nicht erreichbar."
 		_fail()
+
+func _close() -> void:
+	if _ws and _ws.get_ready_state() != WebSocketPeer.STATE_CLOSED:
+		_ws.close()
+	if _tls:
+		_tls.disconnect_from_stream()
+	if _tcp:
+		_tcp.disconnect_from_host()
+	_ws = null
+	_tls = null
+	_tcp = null
+
+## 0 = connecting, 1 = open, 2 = closed
+func _transport_state() -> int:
+	if _ws:
+		_ws.poll()
+		match _ws.get_ready_state():
+			WebSocketPeer.STATE_CONNECTING:
+				return 0
+			WebSocketPeer.STATE_OPEN:
+				return 1
+		return 2
+	if _tcp:
+		_tcp.poll()
+		var ts := _tcp.get_status()
+		if ts == StreamPeerTCP.STATUS_CONNECTING:
+			return 0
+		if ts != StreamPeerTCP.STATUS_CONNECTED:
+			return 2
+		if not _use_tls:
+			return 1
+		if _tls == null:
+			_tls = StreamPeerTLS.new()
+			if _tls.connect_to_stream(_tcp, _tls_host, TLSOptions.client()) != OK:
+				return 2
+		_tls.poll()
+		match _tls.get_status():
+			StreamPeerTLS.STATUS_HANDSHAKING:
+				return 0
+			StreamPeerTLS.STATUS_CONNECTED:
+				return 1
+		_fail_reason = "TLS-Verbindung fehlgeschlagen (Zertifikat?)."
+		return 2
+	return 2
+
+func _read() -> void:
+	if _ws:
+		while _ws.get_available_packet_count() > 0:
+			_rx.append_array(_ws.get_packet())
+		return
+	var s: StreamPeer = _tls if _use_tls else _tcp
+	var n := s.get_available_bytes()
+	if n > 0:
+		var r := s.get_partial_data(n)
+		if r[0] == OK:
+			_rx.append_array(r[1])
+
+func _send(p: PackedByteArray) -> void:
+	if _ws:
+		if _ws.get_ready_state() == WebSocketPeer.STATE_OPEN:
+			_ws.send(p, WebSocketPeer.WRITE_MODE_BINARY)
+			_last_tx = _now()
+		return
+	var s: StreamPeer = _tls if _use_tls else _tcp
+	if s:
+		s.put_data(p)
+		_last_tx = _now()
 
 func _fail() -> void:
 	connected = false
-	if ws.get_ready_state() != WebSocketPeer.STATE_CLOSED:
-		ws.close()
+	_sent_connect = false
+	_close()
 	if _host_scan and my_color != "" and opp_id == "":
 		# host has not shared anything that depends on this relay yet → try the next one
 		_try_broker = (_try_broker + 1) % BROKERS.size()
@@ -146,8 +272,10 @@ func _fail() -> void:
 		status_changed.emit("Relais nicht erreichbar – versuche ein anderes …")
 		_retry_at = _now() + 0.5
 	else:
-		status_changed.emit("Verbindung unterbrochen – verbinde neu …")
+		var why := (" (" + _fail_reason + ")") if _fail_reason != "" else ""
+		status_changed.emit("Keine Verbindung zu %s%s – neuer Versuch …" % [server_name(), why])
 		_retry_at = _now() + 3.0
+	_fail_reason = ""
 
 func _process(delta: float) -> void:
 	if not active:
@@ -157,17 +285,19 @@ func _process(delta: float) -> void:
 			_retry_at = 0.0
 			_open()
 		return
-	ws.poll()
-	var st := ws.get_ready_state()
-	if st == WebSocketPeer.STATE_OPEN:
-		while ws.get_available_packet_count() > 0:
-			_rx.append_array(ws.get_packet())
+	var st := _transport_state()
+	if st == 1:
+		_read()
 		_parse()
-		if _connect_started > 0.0 and not connected:
+		if not active:
+			return
+		if not connected:
 			if not _sent_connect:
 				_send_connect()
 			elif _now() - _connect_started > 8.0:
+				_fail_reason = "Server antwortet nicht."
 				_fail()
+				return
 		if connected:
 			if _now() - _last_tx > KEEPALIVE * 0.6:
 				_send(PackedByteArray([0xC0, 0x00]))  # PINGREQ
@@ -181,38 +311,46 @@ func _process(delta: float) -> void:
 					_publish(_topic(my_color), JSON.stringify(_last_state), true)
 				elif role == "guest" and my_color != "":
 					send_moves([])
-	elif st == WebSocketPeer.STATE_CLOSED:
-		_sent_connect = false
+	elif st == 2:
 		_fail()
-	elif st == WebSocketPeer.STATE_CONNECTING and _now() - _connect_started > 8.0:
-		_sent_connect = false
+		return
+	elif _now() - _connect_started > 8.0:
+		_fail_reason = "Zeitüberschreitung."
 		_fail()
-	# presence: the opponent republishes at least every 20 s
+		return
+	# presence: the opponent republishes at least every 10 s
 	var on := opp_id != "" and _now() - _last_opp < 50.0
 	if on != _opp_online:
 		_opp_online = on
 		opponent_presence.emit(on)
 
-var _sent_connect := false
-
 func _send_connect() -> void:
 	_sent_connect = true
-	var vh := PackedByteArray([0x00, 0x04]) + "MQTT".to_utf8_buffer() + PackedByteArray([0x04, 0x02, 0x00, KEEPALIVE])
+	var use_login := _broker == CUSTOM and custom_user != ""
+	var flags := 0x02
+	if use_login:
+		flags |= 0x80
+		if custom_pass != "":
+			flags |= 0x40
+	var vh := PackedByteArray([0x00, 0x04]) + "MQTT".to_utf8_buffer() + PackedByteArray([0x04, flags, 0x00, KEEPALIVE])
 	var pl := _mqtt_str("dg-" + my_id)
+	if use_login:
+		pl += _mqtt_str(custom_user)
+		if custom_pass != "":
+			pl += _mqtt_str(custom_pass)
 	_send(_packet(0x10, vh + pl))
 
-func _on_connack(ok: bool) -> void:
-	if not ok:
+func _on_connack(rc: int) -> void:
+	if rc != 0:
+		_fail_reason = {4: "Benutzername oder Passwort falsch", 5: "Zugang verweigert"}.get(rc, "Server lehnt ab (Code %d)" % rc)
 		_fail()
 		return
 	connected = true
 	_connect_started = 0.0
-	_sent_connect = false
-	_host_scan = false if opp_id != "" else _host_scan
 	# subscribe to everything under this game
 	var body := PackedByteArray([0x00, 0x01]) + _mqtt_str(TOPIC_ROOT + code + "/#") + PackedByteArray([0x00])
 	_send(_packet(0x82, body))
-	# not every public relay keeps retained messages → ask the other side for its state
+	# not every relay keeps retained messages → ask the other side for its state
 	_publish(_topic("sync"), JSON.stringify({"id": my_id, "v": 1}), false)
 	if role == "host":
 		_announce()
@@ -295,7 +433,9 @@ func _parse() -> void:
 		_rx = _rx.slice(i + length)
 		match head >> 4:
 			2:  # CONNACK
-				_on_connack(body.size() >= 2 and body[1] == 0)
+				_on_connack(body[1] if body.size() >= 2 else 255)
+				if not active or not connected:
+					return
 			3:  # PUBLISH
 				var tl := (body[0] << 8) | body[1]
 				var topic := body.slice(2, 2 + tl).get_string_from_utf8()
@@ -310,11 +450,6 @@ func _publish(topic: String, payload: String, retain: bool) -> void:
 	if not connected:
 		return
 	_send(_packet(0x30 | (0x01 if retain else 0x00), _mqtt_str(topic) + payload.to_utf8_buffer()))
-
-func _send(p: PackedByteArray) -> void:
-	if ws.get_ready_state() == WebSocketPeer.STATE_OPEN:
-		ws.send(p, WebSocketPeer.WRITE_MODE_BINARY)
-		_last_tx = _now()
 
 static func _packet(head: int, body: PackedByteArray) -> PackedByteArray:
 	var out := PackedByteArray([head])
