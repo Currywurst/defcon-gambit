@@ -7,6 +7,7 @@ const Engine3 = preload("res://scripts/engine.gd")
 const Piece = preload("res://scripts/piece.gd")
 const Fx = preload("res://scripts/fx.gd")
 const Lessons = preload("res://scripts/lessons.gd")
+const Net = preload("res://scripts/net.gd")
 
 signal promo_chosen(t: String)
 
@@ -60,6 +61,14 @@ var suggest_text := ""
 var arrow_root: Node3D
 var _arrow_shader: Shader
 
+# online duel
+var net: Node
+var net_pending: Array = []
+var net_resigned := false
+var net_status := ""
+var online_box: VBoxContainer
+var online_status_lbl: Label
+
 # chess school
 const PROGRESS_FILE := "user://schachschule.cfg"
 var lessons_done := {}
@@ -109,6 +118,18 @@ func _ready() -> void:
 	engine = Engine3.new()
 	add_child(engine)
 	engine.bestmove.connect(_on_bestmove)
+	net = Net.new()
+	add_child(net)
+	net.status_changed.connect(func(t):
+		net_status = t
+		if online_status_lbl and is_instance_valid(online_status_lbl):
+			online_status_lbl.text = t)
+	net.opponent_joined.connect(_on_net_joined)
+	net.opponent_state.connect(func(moves, resigned):
+		net_pending = moves
+		net_resigned = resigned
+		_net_try_apply())
+	net.opponent_presence.connect(func(_on): _update_hud())
 	engine.info.connect(_on_info)
 	engine.analysis.connect(_on_analysis)
 	engine.searching.connect(func(_m):
@@ -123,7 +144,16 @@ func _ready() -> void:
 	Sfx.ambient(false)  # no background noise or music
 	_show_menu()
 	_load_progress()
-	if "--shot" in OS.get_cmdline_user_args():
+	var uargs := OS.get_cmdline_user_args()
+	if "--engine-check" in uargs:
+		await get_tree().create_timer(1.0).timeout
+		print("ENGINECHECK available=%s path=%s" % [engine.available, engine.path_used])
+		get_tree().quit(0)
+		return
+	if "--net-host" in uargs or "--net-join" in uargs:
+		shot_mode = true
+		_net_selftest("--net-host" in uargs)
+	elif "--shot" in uargs:
 		shot_mode = true
 		_autoshot()
 
@@ -748,6 +778,12 @@ func _start_game() -> void:
 	player_color = side_pref if side_pref != "r" else ["w", "b"].pick_random()
 	if mode == "2p":
 		player_color = "w"
+	if mode == "online":
+		player_color = net.my_color
+		net_pending = []
+		net_resigned = false
+	elif net.active:
+		net.stop()
 	yaw = 0.0 if player_color == "w" else PI
 	busy = false
 	thinking = false
@@ -841,6 +877,8 @@ func _comment(by: String, captured: bool) -> void:
 func _next_turn() -> void:
 	_refresh_marks()
 	_update_hud()
+	if mode == "online":
+		net.send_moves(logic.uci_moves)
 	var st: String = logic.status()
 	if st != "":
 		_game_end(st)
@@ -858,6 +896,11 @@ func _next_turn() -> void:
 		elif engine.available and not engine.busy:
 			search_turn = logic.turn
 			engine.go(logic.uci_moves, 350, "eval", logic.start_fen)
+	elif mode == "online":
+		if engine.available and not engine.busy:
+			search_turn = logic.turn
+			engine.go(logic.uci_moves, 350, "eval", logic.start_fen)
+		_net_try_apply.call_deferred()
 	elif logic.turn != player_color:
 		_engine_move()
 	else:
@@ -934,7 +977,7 @@ func _defcon() -> int:
 	return 1
 
 func _undo() -> void:
-	if not lesson.is_empty():
+	if not lesson.is_empty() or mode == "online":
 		return
 	if not game_active or busy or thinking or logic.history.is_empty():
 		return
@@ -961,6 +1004,9 @@ func _hint() -> void:
 	if not lesson.is_empty():
 		_lesson_show()
 		return
+	if mode == "online":
+		_say("Im Online-Duell bleibe ich neutral. Keine Tipps – das wäre unfair.")
+		return
 	if not _human_turn() or not engine.available or engine.busy:
 		return
 	search_turn = logic.turn
@@ -969,6 +1015,7 @@ func _hint() -> void:
 
 func _game_end(st: String) -> void:
 	game_active = false
+	_update_hud()
 	if not lesson.is_empty():
 		_update_hud()
 		if st == "mate":
@@ -989,7 +1036,12 @@ func _game_end(st: String) -> void:
 		for pc in pieces.values():
 			if is_instance_valid(pc) and pc.color == winner:
 				pc.play("Victory", 0.2)
-		if mode == "2p":
+		if mode == "online":
+			title = "SIEG" if winner == player_color else "NIEDERLAGE"
+			text = "Matt! Du hast das Online-Duell gewonnen." if winner == player_color else "Matt. Dein Gegner hat das Online-Duell gewonnen."
+			col = UI.GREEN if winner == player_color else UI.RED
+			Sfx.play("win" if winner == player_color else "lose")
+		elif mode == "2p":
 			title = "MATT · %s GEWINNT" % ("WEISS" if winner == "w" else "SCHWARZ")
 			text = "Die Simulation ist beendet. HELIOS notiert das Ergebnis."
 			Sfx.play("win")
@@ -1009,7 +1061,12 @@ func _game_end(st: String) -> void:
 		text = "%s.\n\n[color=#ffd27a]HELIOS:[/color] Niemand verliert. Eine seltene, vernünftige Lösung." % why.get(st, "Remis")
 		Sfx.play("helios")
 	text += "\n\n[color=#93a3b5]%d Züge · %s[/color]" % [logic.san_moves.size(), " ".join(PackedStringArray(logic.san_moves.slice(-6).map(_de)))]
-	_modal(title, text, col, [["NEUE PARTIE", _start_game], ["MENÜ", _show_menu]])
+	if mode == "online":
+		_modal(title, text, col, [["ONLINE-MENÜ", func():
+			_online_leave()
+			_show_online()], ["HAUPTMENÜ", _online_leave]])
+	else:
+		_modal(title, text, col, [["NEUE PARTIE", _start_game], ["MENÜ", _show_menu]])
 	_update_hud()
 
 func _king_falls(color: String) -> void:
@@ -1173,6 +1230,9 @@ func _update_hud() -> void:
 		sc = UI.GOLD
 	elif mode == "2p":
 		st = ("WEISS" if logic.turn == "w" else "SCHWARZ") + " AM ZUG"
+	elif mode == "online":
+		st = "DU BIST AM ZUG" if logic.turn == player_color else "GEGNER ÜBERLEGT …"
+		sc = UI.TEAL if logic.turn == player_color else UI.GOLD
 	else:
 		st = "SIE SIND AM ZUG"
 		sc = UI.TEAL
@@ -1186,6 +1246,8 @@ func _update_hud() -> void:
 		opp_lbl.text = "SCHACHSCHULE · " + str(lesson.title)
 	elif mode == "2p":
 		opp_lbl.text = "ZWEI SPIELER · HELIOS kommentiert"
+	elif mode == "online":
+		opp_lbl.text = "ONLINE · " + ("Gegner verbunden" if net.opponent_online() else "Gegner nicht erreichbar")
 	else:
 		opp_lbl.text = "HELIOS · %s · Elo %s" % ["Stockfish 19" if engine.available else "Notfallkern", "max" if elo >= 3190 else str(elo)]
 	think_lbl.text = _elo_name(elo) if mode == "ai" and lesson.is_empty() else ""
@@ -1210,7 +1272,7 @@ func _update_hud() -> void:
 	var who := ""
 	if absf(e) >= 60.0:
 		var wside := "w" if e > 0 else "b"
-		who = ("  ·  VORTEIL " + ("WEISS" if wside == "w" else "SCHWARZ")) if mode == "2p" or not lesson.is_empty() else ("  ·  VORTEIL " + ("SIE" if wside == player_color else "HELIOS"))
+		who = ("  ·  VORTEIL " + ("WEISS" if wside == "w" else "SCHWARZ")) if mode == "2p" or not lesson.is_empty() else ("  ·  VORTEIL " + (("DU" if wside == player_color else "GEGNER") if mode == "online" else ("SIE" if wside == player_color else "HELIOS")))
 	eval_lbl.text = "BEWERTUNG " + etxt + who
 	if suggest_text != "":
 		eval_lbl.text += "\nVORSCHLAG  " + suggest_text
@@ -1437,7 +1499,7 @@ func _build_hud() -> void:
 	mcc.add_child(mpanel)
 	menu_box = VBoxContainer.new()
 	menu_box.add_theme_constant_override("separation", 14)
-	menu_box.custom_minimum_size.x = 680
+	menu_box.custom_minimum_size.x = 820
 	mpanel.add_child(menu_box)
 
 func _toggle_view() -> void:
@@ -1487,6 +1549,11 @@ func _opt_row(title: String, options: Array, current: String, setter: Callable) 
 
 func _show_menu() -> void:
 	modal_root.visible = false
+	if mode == "online" and game_active:
+		_show_online_ingame()
+		return
+	if mode == "online":
+		mode = "ai"
 	menu_box.custom_minimum_size.x = 680
 	for c in menu_box.get_children():
 		menu_box.remove_child(c)
@@ -1547,6 +1614,9 @@ func _show_menu() -> void:
 	var school := UI.button("SCHACHSCHULE", _show_school)
 	school.custom_minimum_size = Vector2(190, 54)
 	row.add_child(school)
+	var online := UI.button("ONLINE", _show_online)
+	online.custom_minimum_size = Vector2(130, 54)
+	row.add_child(online)
 	var quit := UI.button("BEENDEN", func(): get_tree().quit())
 	quit.custom_minimum_size = Vector2(150, 54)
 	row.add_child(quit)
@@ -1554,6 +1624,197 @@ func _show_menu() -> void:
 	menu_box.add_child(UI.label("ESC Menü · F11 Vollbild · M Effekte an/aus", 15, UI.MUTED, "mono"))
 	menu_root.visible = true
 	_update_hud()
+
+# ================================================================= online duel
+
+func _clear_menu(width: float) -> void:
+	modal_root.visible = false
+	for c in menu_box.get_children():
+		menu_box.remove_child(c)
+		c.queue_free()
+	menu_box.custom_minimum_size.x = width
+
+func _menu_title(text: String, col: Color) -> void:
+	var t := UI.label(text, 46, UI.glow(col, 1.4), "title")
+	t.add_theme_font_override("font", UI.spaced("title", 8))
+	menu_box.add_child(t)
+
+## Lobby: create a game (get a code) or join one with a code.
+func _show_online() -> void:
+	_clear_menu(860)
+	_menu_title("ONLINE-DUELL", UI.TEAL)
+	menu_box.add_child(UI.label("Spiele gegen einen Menschen an einem anderen Rechner – ohne Server, ohne VPN, ohne Anmeldung. Einer erstellt ein Spiel und schickt den Code per SMS, WhatsApp oder Mail, der andere gibt ihn ein.", 18, UI.MUTED))
+	(menu_box.get_child(menu_box.get_child_count() - 1) as Label).autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	menu_box.add_child(UI.header("SPIEL ERSTELLEN", UI.GOLD))
+	var pick := ["w"]
+	var crow := HBoxContainer.new()
+	crow.add_theme_constant_override("separation", 8)
+	var cl := UI.label("ICH SPIELE", 16, UI.MUTED, "mono")
+	cl.custom_minimum_size.x = 140
+	crow.add_child(cl)
+	var cbtns := []
+	for o in [["WEISS", "w"], ["SCHWARZ", "b"], ["ZUFALL", "r"]]:
+		var b := UI.button(o[0], func():
+			pick[0] = o[1]
+			for i in cbtns.size():
+				cbtns[i].modulate = Color(1, 1, 1) if ["w", "b", "r"][i] == o[1] else Color(0.55, 0.6, 0.65))
+		b.custom_minimum_size = Vector2(150, 44)
+		cbtns.append(b)
+		crow.add_child(b)
+	for i in cbtns.size():
+		cbtns[i].modulate = Color(1, 1, 1) if i == 0 else Color(0.55, 0.6, 0.65)
+	var spacer := Control.new()
+	spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	crow.add_child(spacer)
+	var create := UI.button("CODE ERZEUGEN", func():
+		var c: String = pick[0] if pick[0] != "r" else ["w", "b"].pick_random()
+		net.host(c)
+		_show_online_wait(), true)
+	create.custom_minimum_size = Vector2(220, 44)
+	crow.add_child(create)
+	menu_box.add_child(crow)
+	menu_box.add_child(UI.header("SPIEL BEITRETEN", UI.GOLD))
+	var jrow := HBoxContainer.new()
+	jrow.add_theme_constant_override("separation", 8)
+	var le := LineEdit.new()
+	le.placeholder_text = "Code eingeben, z. B. 3DV2-Q974"
+	le.custom_minimum_size = Vector2(0, 46)
+	le.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	le.add_theme_font_override("font", UI.font("mono"))
+	le.add_theme_font_size_override("font_size", 22)
+	le.max_length = 16
+	jrow.add_child(le)
+	var paste := UI.button("EINFÜGEN", func(): le.text = Net.pretty(Net.normalize(DisplayServer.clipboard_get())))
+	paste.custom_minimum_size = Vector2(140, 46)
+	jrow.add_child(paste)
+	var err := UI.label("", 16, UI.RED)
+	var do_join := func():
+		if net.join(le.text):
+			_show_online_wait()
+		else:
+			err.text = "Das ist kein gültiger Code. Er hat 8 Zeichen, z. B. 3DV2-Q974."
+	le.text_submitted.connect(func(_t): do_join.call())
+	var join := UI.button("BEITRETEN", do_join, true)
+	join.custom_minimum_size = Vector2(170, 46)
+	jrow.add_child(join)
+	menu_box.add_child(jrow)
+	menu_box.add_child(err)
+	var row := HBoxContainer.new()
+	row.alignment = BoxContainer.ALIGNMENT_END
+	var back := UI.button("ZURÜCK", func():
+		net.stop()
+		_show_menu())
+	back.custom_minimum_size = Vector2(170, 46)
+	row.add_child(back)
+	menu_box.add_child(row)
+	menu_root.visible = true
+
+## Waiting screen: shows the code (host) or the join progress (guest).
+func _show_online_wait() -> void:
+	_clear_menu(760)
+	_menu_title("ONLINE-DUELL", UI.TEAL)
+	if net.role == "host":
+		menu_box.add_child(UI.label("Dein Spielcode", 16, UI.MUTED, "mono"))
+		var code_lbl := UI.label(Net.pretty(net.code), 64, UI.glow(UI.GOLD, 1.4), "mono")
+		code_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		menu_box.add_child(code_lbl)
+		var info := UI.label("Schick diesen Code per SMS, WhatsApp oder Mail an deinen Gegner. Das Spiel startet automatisch, sobald er beitritt. Du spielst %s." % ("Weiß" if net.my_color == "w" else "Schwarz"), 18, UI.TEXT)
+		info.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		menu_box.add_child(info)
+		var copy := UI.button("CODE KOPIEREN", func():
+			DisplayServer.clipboard_set("Spiel mit mir DEFCON GAMBIT! Mein Spielcode: %s" % Net.pretty(net.code))
+			online_status_lbl.text = "Code kopiert – jetzt einfügen und verschicken."
+			, true)
+		copy.custom_minimum_size = Vector2(0, 50)
+		menu_box.add_child(copy)
+		# the code may change if the first relay is unreachable → keep the label current
+		var tw := code_lbl.create_tween().set_loops()
+		tw.tween_interval(0.5)
+		tw.tween_callback(func(): code_lbl.text = Net.pretty(net.code))
+	else:
+		menu_box.add_child(UI.label("Trete Spiel %s bei …" % Net.pretty(net.code), 22, UI.TEXT))
+	online_status_lbl = UI.label(net_status, 17, UI.TEAL, "mono")
+	online_status_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	menu_box.add_child(online_status_lbl)
+	var row := HBoxContainer.new()
+	row.alignment = BoxContainer.ALIGNMENT_END
+	var back := UI.button("ABBRECHEN", func():
+		net.stop()
+		_show_online())
+	back.custom_minimum_size = Vector2(170, 46)
+	row.add_child(back)
+	menu_box.add_child(row)
+	menu_root.visible = true
+
+func _on_net_joined(_my_color: String) -> void:
+	mode = "online"
+	Sfx.play("helios")
+	_start_game()
+	_say("Verbindung steht. Zwei Menschen, ein Brett. Ich sehe nur zu.")
+
+## Applies the opponent's latest move once nothing is animating.
+func _net_try_apply() -> void:
+	if mode != "online" or not game_active:
+		return
+	if net_resigned:
+		game_active = false
+		net_resigned = false
+		Sfx.play("win")
+		_modal("SIEG", "Dein Gegner hat aufgegeben.", UI.GREEN, [["ONLINE-MENÜ", func():
+			_online_leave()
+			_show_online()], ["HAUPTMENÜ", _online_leave]])
+		_update_hud()
+		return
+	if busy or thinking or logic.turn == player_color:
+		return
+	var mine: Array = logic.uci_moves
+	var theirs := net_pending
+	if theirs.size() != mine.size() + 1:
+		return
+	for i in mine.size():
+		if str(theirs[i]) != str(mine[i]):
+			return
+	var m = logic.find_uci(str(theirs[-1]))
+	if m != null:
+		_execute(m)
+
+func _online_resign() -> void:
+	net.send_moves(logic.uci_moves, true)
+	game_active = false
+	Sfx.play("lose")
+	_modal("AUFGEGEBEN", "Du hast das Online-Duell aufgegeben.", UI.RED, [["ONLINE-MENÜ", func():
+		_online_leave()
+		_show_online()], ["HAUPTMENÜ", _online_leave]])
+	menu_root.visible = false
+	_update_hud()
+
+func _online_leave() -> void:
+	net.stop()
+	game_active = false
+	mode = "ai"
+	modal_root.visible = false
+	_show_menu()
+
+## ESC menu during an online game.
+func _show_online_ingame() -> void:
+	_clear_menu(620)
+	_menu_title("ONLINE-DUELL", UI.TEAL)
+	menu_box.add_child(UI.label("Code %s · %s" % [Net.pretty(net.code), "Gegner verbunden" if net.opponent_online() else "Gegner gerade nicht erreichbar"], 18, UI.MUTED))
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 10)
+	var cont := UI.button("WEITERSPIELEN", func(): menu_root.visible = false, true)
+	cont.custom_minimum_size = Vector2(0, 54)
+	cont.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	row.add_child(cont)
+	var res := UI.button("AUFGEBEN", _online_resign)
+	res.custom_minimum_size = Vector2(160, 54)
+	row.add_child(res)
+	var leave := UI.button("VERLASSEN", _online_leave)
+	leave.custom_minimum_size = Vector2(160, 54)
+	row.add_child(leave)
+	menu_box.add_child(row)
+	menu_box.add_child(UI.label("Verlassen beendet die Partie für beide.", 15, UI.MUTED, "mono"))
+	menu_root.visible = true
 
 # ================================================================= move suggestion arrow
 
@@ -1954,6 +2215,65 @@ func _shot(name: String) -> void:
 	DirAccess.make_dir_recursive_absolute(dir)
 	RenderingServer.force_draw(false)
 	get_viewport().get_texture().get_image().save_png(dir.path_join(name + ".png"))
+
+## Test: two game windows play a short online game against each other.
+func _net_selftest(is_host: bool) -> void:
+	var who := "host" if is_host else "guest"
+	var code_file := "/tmp/defcon_net_code.txt"
+	battle_mode = "short"
+	await wait(1.0)
+	_show_online()
+	await wait(0.5)
+	if is_host:
+		_shot("n_%s_1_lobby" % who)
+		net.host("w")
+		_show_online_wait()
+		while not net.connected:
+			await wait(0.2)
+		await wait(0.5)
+		_shot("n_%s_2_code" % who)
+		var f := FileAccess.open(code_file, FileAccess.WRITE)
+		f.store_string(Net.pretty(net.code))
+		f.close()
+	else:
+		var code := ""
+		while code == "":
+			await wait(0.3)
+			if FileAccess.file_exists(code_file):
+				code = FileAccess.get_file_as_string(code_file).strip_edges()
+		DirAccess.remove_absolute(code_file)
+		net.join(code)
+		_show_online_wait()
+		await wait(0.3)
+		_shot("n_%s_2_joining" % who)
+	var t0 := Time.get_ticks_msec()
+	while mode != "online" or not game_active:
+		await wait(0.2)
+		if Time.get_ticks_msec() - t0 > 60000:
+			print("NETTEST %s FAIL no opponent" % who)
+			get_tree().quit(1)
+			return
+	print("NETTEST %s connected as %s after %.1fs" % [who, player_color, (Time.get_ticks_msec() - t0) / 1000.0])
+	var line := ["e2e4", "e7e5", "f1c4", "b8c6", "d1h5", "g8f6", "h5f7"]
+	var shot_n := 3
+	while game_active and Time.get_ticks_msec() - t0 < 180000:
+		await wait(0.4)
+		if _human_turn() and logic.uci_moves.size() < line.size():
+			await wait(0.8)
+			var m = logic.find_uci(line[logic.uci_moves.size()])
+			_execute(m)
+			if shot_n < 6:
+				await wait(0.3)
+				_shot("n_%s_%d_game" % [who, shot_n])
+				shot_n += 1
+	for i in 40:
+		await wait(0.25)
+		if modal_root.visible:
+			break
+	await wait(0.6)
+	_shot("n_%s_9_end" % who)
+	print("NETTEST %s finished moves=%s status=%s" % [who, " ".join(PackedStringArray(logic.uci_moves)), logic.status()])
+	get_tree().quit(0)
 
 func _autoshot() -> void:
 	await wait(1.5)

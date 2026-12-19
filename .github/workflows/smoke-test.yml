@@ -1,0 +1,35 @@
+name: Release smoke test
+# Downloads the published release packages and checks on real Windows and Linux machines
+# that the game starts and finds its bundled Stockfish.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: gh release download --repo "${{ github.repository }}" --pattern "DEFCON-Gambit-Linux.tar.gz"
+      - name: Start game headless and check engine
+        run: |
+          tar xzf DEFCON-Gambit-Linux.tar.gz
+          cd DEFCON-Gambit-Linux
+          ./"DEFCON Gambit.x86_64" --headless -- --engine-check | tee out.txt
+          grep -q "ENGINECHECK available=true" out.txt
+  windows:
+    runs-on: windows-latest
+    steps:
+      - name: Download
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: gh release download --repo "${{ github.repository }}" --pattern "DEFCON-Gambit-Windows.zip"
+      - name: Start game headless and check engine
+        shell: pwsh
+        run: |
+          Expand-Archive DEFCON-Gambit-Windows.zip -DestinationPath .
+          cd DEFCON-Gambit-Windows
+          $p = Start-Process -FilePath ".\DEFCON Gambit.exe" -ArgumentList "--headless","--","--engine-check" -RedirectStandardOutput out.txt -PassThru -Wait
+          Get-Content out.txt
+          if (-not (Select-String -Path out.txt -Pattern "ENGINECHECK available=true")) { exit 1 }

@@ -7,3 +7,5 @@ shots/
 assets/codex_*_run.log
 assets/codex_run.log
 .DS_Store
+build/
+release/

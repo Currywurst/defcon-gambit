@@ -1,46 +1,78 @@
 # DEFCON GAMBIT
 
 Ein 3D-Kampfschach im Stil der Kalter-Krieg-Kommandozentralen: Jede geschlagene Figur wird als
-kleine Kampfszene inszeniert. Gegner ist **HELIOS**, angetrieben von **Stockfish**.
+kleine Kampfszene inszeniert. Gegner ist **HELIOS**, angetrieben von **Stockfish 19**.
+Oder du spielst **online** gegen einen Freund, ohne Server, ohne VPN, nur mit einem Spielcode.
 
-![War Room](assets/previews/warroom.png)
+![Kampfszene](docs/screenshots/kampf-koenig.jpg)
+
+## Download
+
+| System | Datei | Starten |
+|---|---|---|
+| **Windows** (64 Bit) | [DEFCON-Gambit-Windows.zip](https://github.com/Currywurst/defcon-gambit/releases/latest/download/DEFCON-Gambit-Windows.zip) | Entpacken, `DEFCON Gambit.exe` doppelklicken |
+| **macOS** (Apple Silicon und Intel) | [DEFCON-Gambit-Mac.zip](https://github.com/Currywurst/defcon-gambit/releases/latest/download/DEFCON-Gambit-Mac.zip) | Entpacken, `DEFCON Gambit` starten |
+| **Linux** (x86-64) | [DEFCON-Gambit-Linux.tar.gz](https://github.com/Currywurst/defcon-gambit/releases/latest/download/DEFCON-Gambit-Linux.tar.gz) | Entpacken, `DEFCON Gambit.x86_64` starten |
+
+Stockfish ist in allen Paketen schon enthalten, du musst nichts installieren.
+
+**Beim ersten Start fragen Windows und macOS nach**, weil das Spiel nicht bei Microsoft bzw. Apple
+registriert ist:
+
+- **Windows:** Bei „Der Computer wurde durch Windows geschützt“ auf *Weitere Informationen* und
+  dann *Trotzdem ausführen* klicken.
+- **macOS:** Die App mit Rechtsklick → *Öffnen* starten. Klappt das nicht, unter
+  *Systemeinstellungen → Datenschutz & Sicherheit* ganz unten *Dennoch öffnen* wählen.
 
 ## Funktionen
 
-- **Spiel gegen HELIOS** (Stockfish, einstellbare Stärke) oder zu zweit an einem Rechner
+- **Spiel gegen HELIOS** mit einstellbarer Stärke (Elo 1320 bis volle Stockfish-Stärke)
+- **Zu zweit** an einem Rechner
+- **Online-Duell** gegen einen Freund an einem anderen Rechner, siehe unten
 - **Kampfszenen** für alle sechs Figurenarten, mit Animationen, Effekten und Sounds
-- **War Room** in 3D mit Wandbildschirmen, die live die Stockfish-Analyse zeigen:
-  Suchtiefe, Hauptvariante, Bewertung, Bewertungsverlauf, Partieprotokoll
-- **DEFCON-Anzeige**, die sich nach der Bewertung der Stellung richtet
-- **Tipp-Taste** (H): Stockfish zeigt den besten Zug als leuchtenden Pfeil auf dem Brett
-- **Schachschule** mit 21 Lektionen, Erklärungen wahlweise für Kinder oder Erwachsene:
-  - Eröffnungen: Italienisch, Spanisch, Damengambit, Londoner System, Sizilianisch,
-    Französisch, Caro-Kann, Skandinavisch
-  - Berühmte Fallen: Schäfermatt, Narrenmatt, Seekadettenmatt, Elefantenfalle,
-    Englund-Gambit-Falle, Blackburne-Falle, Arche-Noah-Falle
-  - Taktik: Grundreihenmatt, Damenmatt, Treppenmatt, Springergabel, Spieß, Bauerngabel
-  - Geschaffte Lektionen werden abgehakt und gespeichert
+- **War Room** in 3D: Die Wandbildschirme zeigen live, was Stockfish rechnet
+  (Suchtiefe, Hauptvariante, Bewertung, Verlauf, Partieprotokoll)
+- **DEFCON-Anzeige**, die mit der Bewertung der Stellung steigt
+- **Tipp-Taste** (H): Stockfish zeigt den besten Zug als leuchtenden Pfeil
+- **Schachschule** mit 21 Lektionen, Erklärungen wahlweise für Kinder oder Erwachsene;
+  geschaffte Lektionen werden abgehakt
 
-## Voraussetzungen
+| | |
+|---|---|
+| ![Dame greift an](docs/screenshots/kampf-dame.jpg) | ![Läufer greift an](docs/screenshots/kampf-laeufer.jpg) |
+| ![Springer](docs/screenshots/kampf-springer.jpg) | ![Spielbrett](docs/screenshots/brett.jpg) |
+| ![Stockfish-Suche an der Wand](docs/screenshots/wand-suche.jpg) | ![Hauptvariante an der Wand](docs/screenshots/wand-hauptvariante.jpg) |
 
-- [Godot 4.7](https://godotengine.org/) (Forward+)
-- [Stockfish](https://stockfishchess.org/) unter `/opt/homebrew/bin/stockfish`,
-  `/usr/local/bin/stockfish`, `/usr/bin/stockfish` oder `/usr/games/stockfish`.
-  Ohne Stockfish spielt HELIOS mit einem einfachen eingebauten Notfallkern.
+## Online-Duell
 
-Auf dem Mac mit Homebrew:
+1. Spieler A: **Menü → ONLINE → CODE ERZEUGEN**. Das Spiel zeigt einen Code wie `2HEZ-AXJY`.
+2. A schickt den Code per SMS, WhatsApp oder Mail an Spieler B.
+3. Spieler B: **Menü → ONLINE**, Code eingeben oder einfügen, **BEITRETEN**.
+4. Die Partie startet bei beiden automatisch.
 
-```bash
-brew install godot stockfish
-```
+| | |
+|---|---|
+| ![Spielcode](docs/screenshots/online-code.jpg) | ![Sieg im Online-Duell](docs/screenshots/online-sieg.jpg) |
 
-## Starten
+**Wie das ohne Server und ohne VPN funktioniert:** Beide Spiele verbinden sich *nach außen* mit
+einem öffentlichen, kostenlosen MQTT-Relais (`broker.emqx.io`, als Ausweich `test.mosquitto.org`),
+so wie ein Browser eine Webseite aufruft. Deshalb braucht es keine Portfreigaben oder
+Router-Einstellungen. Der Code bestimmt einen gemeinsamen Kanal auf dem Relais, über den nur die
+Schachzüge laufen. Jedes Spiel prüft die Züge des Gegners nach den Schachregeln. Bricht die
+Verbindung ab, verbindet es sich neu und holt den Stand nach. Im Online-Duell sind Tipp und
+Zugrücknahme abgeschaltet.
 
-```bash
-godot --path .
-```
+## Schachschule
 
-Auf dem Mac geht auch ein Doppelklick auf `DEFCON Gambit starten.command`.
+| | |
+|---|---|
+| ![Schachschule](docs/screenshots/schachschule-menue.jpg) | ![Lektion mit Zugpfeil](docs/screenshots/schachschule-pfeil.jpg) |
+
+- **Eröffnungen:** Italienisch, Spanisch, Damengambit, Londoner System, Sizilianisch,
+  Französisch, Caro-Kann, Skandinavisch
+- **Berühmte Fallen:** Schäfermatt, Narrenmatt, Seekadettenmatt, Elefantenfalle,
+  Englund-Gambit-Falle, Blackburne-Falle, Arche-Noah-Falle
+- **Taktik:** Grundreihenmatt, Damenmatt, Treppenmatt, Springergabel, Spieß, Bauerngabel
 
 ## Steuerung
 
@@ -56,20 +88,34 @@ Auf dem Mac geht auch ein Doppelklick auf `DEFCON Gambit starten.command`.
 | F11 | Vollbild |
 | M | Effekte an/aus |
 
-## Aufbau
+## Aus dem Quelltext starten
 
-- `scripts/main.gd`: Spielablauf, Kamera, HUD, Kampfszenen, Schachschule
+Voraussetzungen: [Godot 4.7](https://godotengine.org/) und [Stockfish](https://stockfishchess.org/)
+(Mac: `brew install godot stockfish`).
+
+```bash
+godot --path .
+```
+
+Aufbau:
+
+- `scripts/main.gd`: Spielablauf, Kamera, HUD, Kampfszenen, Schachschule, Online-Menü
 - `scripts/chess_logic.gd`: Schachregeln (per Perft-Test geprüft)
 - `scripts/engine.gd`: Anbindung an Stockfish über UCI
+- `scripts/net.gd`: Online-Duell über öffentliche MQTT-Relais
 - `scripts/lessons.gd`: Inhalte der Schachschule
 - `scripts/piece.gd`, `fx.gd`, `sfx.gd`: Figuren, Effekte, Sounds
 - `assets/models/`: Figuren, Brett und War Room als glTF, in Blender modelliert
   (Quelldateien in `assets/blender/`)
-- `tests/`: Perft-, Engine- und Lektionstests
-
-## Tests
+- `tests/`: Perft-, Engine-, Lektions- und Online-Tests
 
 ```bash
 godot --headless --path . --script tests/perft.gd
 godot --headless --path . --script tests/lessons_test.gd
+godot --headless --path . --script tests/net_test.gd
 ```
+
+## Lizenzen
+
+Die Download-Pakete enthalten [Stockfish 19](https://github.com/official-stockfish/Stockfish/tree/sf_19),
+lizenziert unter der GNU GPL v3 (Lizenztext im Ordner `stockfish`).

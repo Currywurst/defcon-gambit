@@ -9,6 +9,7 @@ signal searching(moves: Array)
 const PATHS := ["/opt/homebrew/bin/stockfish", "/usr/local/bin/stockfish", "/usr/bin/stockfish", "/usr/games/stockfish"]
 
 var available := false
+var path_used := ""
 var busy := false
 var kind := ""
 var _pipe: FileAccess
@@ -18,12 +19,17 @@ var _quit := false
 
 func start() -> bool:
 	var path := ""
-	for p in PATHS:
+	# the downloadable builds ship Stockfish next to the game; fall back to an installed one
+	var here := OS.get_executable_path().get_base_dir()
+	var bundled := [here.path_join("stockfish/stockfish.exe"), here.path_join("stockfish/stockfish"),
+		here.path_join("../Resources/stockfish/stockfish")]
+	for p in bundled + PATHS:
 		if FileAccess.file_exists(p):
 			path = p
 			break
 	if path == "":
 		return false
+	path_used = path
 	var r := OS.execute_with_pipe(path, [])
 	if r.is_empty():
 		return false
