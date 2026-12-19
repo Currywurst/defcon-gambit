@@ -70,7 +70,7 @@ var perf_last_pipe := 0
 
 # settings (user://settings.cfg)
 const SETTINGS_FILE := "user://settings.cfg"
-var settings := {"rotate": true, "view2d": false, "relay": "public", "url": "", "user": "", "pass": "", "clock": "", "gfx": "auto"}
+var settings := {"rotate": true, "view2d": false, "relay": "public", "url": "", "user": "", "pass": "", "clock": "", "gfx": "auto", "auto_lvl": "hoch", "auto_cap": 0}
 var board2d: Control
 var arrow_sq := [-1, -1]
 var _font2d: Font
@@ -107,6 +107,13 @@ var online_status_lbl: Label
 const PROGRESS_FILE := "user://schachschule.cfg"
 var lessons_done := {}
 var shot_mode := false
+
+# ---- update check: asks GitHub for the newest release once per start
+const RELEASES_API := "https://api.github.com/repos/Currywurst/defcon-gambit/releases/latest"
+const RELEASES_PAGE := "https://github.com/Currywurst/defcon-gambit/releases/latest"
+var update_ver := ""             ## newer version found on GitHub ("" = none / not checked)
+var update_url := RELEASES_PAGE
+var update_slot: VBoxContainer   ## place for the notice in the main menu
 var lesson := {}
 var lesson_step := 0
 var lesson_aud := "k"
@@ -133,6 +140,7 @@ var gfx_level := "hoch"          ## level in use (AUTO may step down)
 var _gfx_acc := 0.0
 var _gfx_frames := 0
 var _gfx_slow := 0
+var fps_cap := 0                 ## 0 = display refresh rate, 30 = locked to an even 30 fps
 
 # HUD
 var hud: Control
@@ -181,7 +189,6 @@ func _ready() -> void:
 	_build_world()
 	_build_hud()
 	_apply_settings()
-	get_window().size_changed.connect(_on_window_resized)
 	_spawn_all()
 	_prewarm_fx.call_deferred()
 	Sfx.ambient(false)  # no background noise or music
@@ -205,6 +212,8 @@ func _ready() -> void:
 	elif "--shot" in uargs:
 		shot_mode = true
 		_autoshot()
+	else:
+		_check_update()
 
 # ================================================================= world
 
@@ -1690,6 +1699,9 @@ func _show_menu() -> void:
 	menu_box.add_child(t2)
 	var sub := UI.label("Strategische Simulation · Gegner: HELIOS (%s)" % ("Stockfish 19" if engine.available else "Stockfish nicht gefunden – Notfallkern"), 17, UI.MUTED)
 	menu_box.add_child(sub)
+	update_slot = VBoxContainer.new()
+	menu_box.add_child(update_slot)
+	_fill_update_slot()
 	var gap := Control.new()
 	gap.custom_minimum_size.y = 10
 	menu_box.add_child(gap)
@@ -1769,6 +1781,10 @@ func _save_settings() -> void:
 	_apply_settings()
 
 func _apply_settings() -> void:
+	if settings.gfx == "auto":
+		gfx_level = str(settings.auto_lvl)
+		if fps_cap != int(settings.auto_cap):
+			_set_fps_cap(int(settings.auto_cap))
 	_apply_graphics(gfx_level if settings.gfx == "auto" else str(settings.gfx))
 	net.use_custom = settings.relay == "custom" and str(settings.url).strip_edges() != ""
 	net.custom_url = str(settings.url).strip_edges()
@@ -1778,12 +1794,10 @@ func _apply_settings() -> void:
 		board2d.visible = settings.view2d
 		board2d.queue_redraw()
 
-## Each level renders the 3D scene with at most this many pixels; the HUD always stays at full
-## resolution. Measured on a MacBook Pro M1 in Retina fullscreen (2880 × 1800 = 5.2 Mpx):
-## all effects at full resolution 27 fps, at half resolution per axis 73 fps – pixels cost far
-## more than the effects, so large/Retina screens render 3D at a lower scale (FSR upscaling).
-const GFX_BUDGET := {"hoch": 1.35e6, "mittel": 1.0e6, "niedrig": 0.7e6}
-
+## The 3D scene is always rendered at the full screen resolution – upscaling a lower resolution
+## looked pixelated on Retina screens. Smoothness comes from the effects and the frame cap instead.
+## Measured on a MacBook Pro M1 in Retina fullscreen (2880 × 1800): HOCH 26 fps, MITTEL 35,
+## NIEDRIG 40 – so such machines run an even 30 fps (better than uneven 35 on a 60 Hz screen).
 ## HOCH: reflections, ambient occlusion, SMAA · MITTEL: no reflections, FXAA
 ## NIEDRIG: no reflections / AO, FXAA
 func _apply_graphics(level: String) -> void:
@@ -1795,50 +1809,69 @@ func _apply_graphics(level: String) -> void:
 	world_env.ssr_enabled = level == "hoch"
 	world_env.ssao_enabled = level != "niedrig"
 	vpt.screen_space_aa = Viewport.SCREEN_SPACE_AA_SMAA if level == "hoch" else Viewport.SCREEN_SPACE_AA_FXAA
-	var px := float(vpt.get_visible_rect().size.x * vpt.get_visible_rect().size.y)
-	var win := get_window().size
-	px = maxf(px, float(win.x * win.y))
-	var budget: float = GFX_BUDGET[level]
-	if OS.get_environment("GFX_BUDGET_MUL") != "":   # test hook: simulate a slower machine
-		budget *= float(OS.get_environment("GFX_BUDGET_MUL"))
-	var sc := clampf(sqrt(budget / maxf(px, 1.0)), 0.4, 1.0)
-	vpt.scaling_3d_scale = sc
-	# FSR sharpens moderate upscaling; around half resolution (Retina) it costs ~3 ms and plain
-	# pixel doubling looks the same on a high-density screen
-	vpt.scaling_3d_mode = Viewport.SCALING_3D_MODE_FSR if sc < 0.95 and sc > 0.62 else Viewport.SCALING_3D_MODE_BILINEAR
+	vpt.scaling_3d_mode = Viewport.SCALING_3D_MODE_BILINEAR
+	vpt.scaling_3d_scale = 1.0
 	if not perf_on:
-		print("GRAFIK %s: Fenster %dx%d, 3D-Auflösung %d %%" % [level, win.x, win.y, int(sc * 100)])
+		var win := get_window().size
+		print("GRAFIK %s: Fenster %dx%d, volle Auflösung, %s" % [level, win.x, win.y, "30 Bilder/s fest" if fps_cap == 30 else "Bildrate des Bildschirms"])
 
-func _on_window_resized() -> void:
-	_apply_graphics(gfx_level)
+func _set_fps_cap(cap: int) -> void:
+	fps_cap = cap
+	Engine.max_fps = cap
+	if settings.gfx == "auto":
+		settings.auto_cap = cap
 
-## AUTO: if the machine cannot keep up with the display for a few seconds, use the next lower level.
+## Watches the frame time for a few seconds at a time.
+## 1. The display rate (60 Hz) cannot be held -> lock to an even 30 fps (any setting).
+## 2. Even 30 fps cannot be held -> AUTO switches to the next lower level; only below NIEDRIG
+##    does it start to lower the 3D resolution, as the very last resort for slow machines.
+## What AUTO found is remembered, so the next start begins there.
 func _gfx_watch(delta: float) -> void:
-	if settings.gfx != "auto" or cinematic or perf_on or shot_mode or get_viewport().scaling_3d_scale <= 0.41 and gfx_level == "niedrig":
+	# a window in the background is barely drawn by the OS and would fake fast frames
+	if cinematic or perf_on or shot_mode or not (get_window().has_focus() or OS.get_environment("GFX_SLOW_MS") != ""):
 		_gfx_acc = 0.0
 		_gfx_frames = 0
 		return
+	var slow_test := OS.get_environment("GFX_SLOW_MS")    # test hook: simulate a slower machine
+	if slow_test != "":
+		OS.delay_usec(int(float(slow_test) * 1000.0 * (1.6 if gfx_level == "hoch" else (1.25 if gfx_level == "mittel" else 1.0))))
 	_gfx_acc += delta
 	_gfx_frames += 1
 	if _gfx_acc < 2.0:
 		return
 	var avg := _gfx_acc / _gfx_frames
-	var target := 1.0 / maxf(30.0, minf(DisplayServer.screen_get_refresh_rate(), 120.0))
-	_gfx_slow = _gfx_slow + 1 if avg > target * 1.1 else 0
 	_gfx_acc = 0.0
 	_gfx_frames = 0
-	if _gfx_slow >= 2:
-		_gfx_slow = 0
-		if gfx_level != "niedrig":
-			var next: String = GFX_LEVELS[GFX_LEVELS.find(gfx_level) + 1]
-			print("GRAFIK AUTO: %.1f ms pro Bild -> %s" % [avg * 1000.0, next])
-			_apply_graphics(next)
-		else:
-			# lowest effects already: keep lowering the 3D resolution until it runs smoothly
-			var vpt := get_viewport()
-			vpt.scaling_3d_scale = maxf(0.4, vpt.scaling_3d_scale - 0.08)
-			vpt.scaling_3d_mode = Viewport.SCALING_3D_MODE_FSR if vpt.scaling_3d_scale > 0.62 else Viewport.SCALING_3D_MODE_BILINEAR
-			print("GRAFIK AUTO: %.1f ms pro Bild -> 3D-Auflösung %d %%" % [avg * 1000.0, int(vpt.scaling_3d_scale * 100)])
+	var refresh := clampf(DisplayServer.screen_get_refresh_rate(), 30.0, 120.0)
+	if fps_cap == 0:
+		_gfx_slow = _gfx_slow + 1 if avg > 1.1 / refresh else 0
+		if _gfx_slow >= 2:
+			_gfx_slow = 0
+			print("GRAFIK: %.1f ms pro Bild -> gleichmäßig 30 Bilder/s" % (avg * 1000.0))
+			_set_fps_cap(30)
+			_save_settings_quiet()
+		return
+	_gfx_slow = _gfx_slow + 1 if avg > 1.06 / 30.0 else 0
+	if _gfx_slow < 2 or settings.gfx != "auto":
+		return
+	_gfx_slow = 0
+	if gfx_level != "niedrig":
+		var next: String = GFX_LEVELS[GFX_LEVELS.find(gfx_level) + 1]
+		print("GRAFIK AUTO: %.1f ms pro Bild -> %s" % [avg * 1000.0, next])
+		settings.auto_lvl = next
+		_apply_graphics(next)
+		_save_settings_quiet()
+	elif get_viewport().scaling_3d_scale > 0.71:
+		var vpt := get_viewport()
+		vpt.scaling_3d_scale = maxf(0.7, vpt.scaling_3d_scale - 0.1)
+		vpt.scaling_3d_mode = Viewport.SCALING_3D_MODE_FSR
+		print("GRAFIK AUTO: %.1f ms pro Bild -> 3D-Auflösung %d %%" % [avg * 1000.0, int(vpt.scaling_3d_scale * 100)])
+
+func _save_settings_quiet() -> void:
+	var cf := ConfigFile.new()
+	for k in settings:
+		cf.set_value("settings", k, settings[k])
+	cf.save(SETTINGS_FILE)
 
 func _toggle_2d() -> void:
 	settings.view2d = not settings.view2d
@@ -1855,8 +1888,11 @@ func _show_settings() -> void:
 		_save_settings()))
 	menu_box.add_child(_opt_row("GRAFIK", [["AUTO", "auto"], ["HOCH", "hoch"], ["MITTEL", "mittel"], ["NIEDRIG", "niedrig"]], str(settings.gfx), func(x):
 		settings.gfx = x
-		if x == "auto":
-			gfx_level = "hoch"
+		# a new choice gets a fresh try at the full display rate
+		settings.auto_lvl = "hoch"
+		settings.auto_cap = 0
+		_set_fps_cap(0)
+		_gfx_slow = 0
 		_save_settings()))
 	menu_box.add_child(_opt_row("BRETT DREHEN", [["AN", "on"], ["AUS", "off"]], "on" if settings.rotate else "off", func(x):
 		settings.rotate = x == "on"
@@ -3140,6 +3176,11 @@ func _perf_report(title: String) -> void:
 func _perf_run() -> void:
 	RenderingServer.viewport_set_measure_render_time(get_viewport().get_viewport_rid(), true)
 	print("PERF display refresh=%.0fHz vsync=%d window=%s" % [DisplayServer.screen_get_refresh_rate(), DisplayServer.window_get_vsync_mode(), get_window().size])
+	if OS.get_environment("PERFGFX") != "":
+		_apply_graphics(OS.get_environment("PERFGFX"))
+	if OS.get_environment("PERFCAP") != "":
+		Engine.max_fps = int(OS.get_environment("PERFCAP"))
+	print("PERF gfx=%s scale=%.2f max_fps=%d" % [gfx_level, get_viewport().scaling_3d_scale, Engine.max_fps])
 	await wait(1.0)
 	perf_on = true
 	perf_last_pipe = _pipelines()
@@ -3362,3 +3403,69 @@ func _clock3d_side(target_yaw: float, dur := 0.0) -> void:
 	tw.tween_property(clock3d, "scale", Vector3.ONE * 0.01, dur * 0.4)
 	tw.tween_callback(func(): clock_pivot.rotation.y = target_yaw)
 	tw.tween_property(clock3d, "scale", Vector3.ONE * 0.68, dur * 0.4).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
+
+
+# ================================================================= update check
+
+func _app_version() -> String:
+	if OS.get_environment("UPDATE_TEST_VERSION") != "":   # test hook: pretend to be an old build
+		return OS.get_environment("UPDATE_TEST_VERSION")
+	return str(ProjectSettings.get_setting("application/config/version", "0"))
+
+## "1.10" > "1.9": compares the numbers part by part.
+static func _version_newer(a: String, b: String) -> bool:
+	var pa := a.trim_prefix("v").split(".")
+	var pb := b.trim_prefix("v").split(".")
+	for i in maxi(pa.size(), pb.size()):
+		var x := int(pa[i]) if i < pa.size() else 0
+		var y := int(pb[i]) if i < pb.size() else 0
+		if x != y:
+			return x > y
+	return false
+
+## Only the public release list is read; nothing about the player is sent.
+func _check_update() -> void:
+	var http := HTTPRequest.new()
+	http.timeout = 10.0
+	add_child(http)
+	http.request_completed.connect(func(result: int, code: int, _h: PackedStringArray, body: PackedByteArray):
+		http.queue_free()
+		if result != HTTPRequest.RESULT_SUCCESS or code != 200:
+			print("UPDATE: keine Antwort von GitHub (%d/%d)" % [result, code])
+			return
+		var data: Variant = JSON.parse_string(body.get_string_from_utf8())
+		if not data is Dictionary:
+			return
+		var tag := str(data.get("tag_name", ""))
+		print("UPDATE: installiert %s, neuestes Release %s" % [_app_version(), tag])
+		if tag != "" and _version_newer(tag, _app_version()):
+			update_ver = tag.trim_prefix("v")
+			update_url = str(data.get("html_url", RELEASES_PAGE))
+			_fill_update_slot()
+			if OS.get_environment("UPDATE_SHOT") != "":
+				await get_tree().create_timer(0.6).timeout
+				DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path("res://shots"))
+				get_viewport().get_texture().get_image().save_png("res://shots/update.png")
+				get_tree().quit())
+	var err := http.request(RELEASES_API, ["User-Agent: DEFCON-Gambit", "Accept: application/vnd.github+json"])
+	if err != OK:
+		http.queue_free()
+
+func _fill_update_slot() -> void:
+	if update_ver == "" or not is_instance_valid(update_slot) or update_slot.get_child_count() > 0:
+		return
+	var panel := PanelContainer.new()
+	panel.add_theme_stylebox_override("panel", UI.sb(Color(0.05, 0.12, 0.10, 0.92), UI.GREEN, 2, 4, 12.0))
+	var h := HBoxContainer.new()
+	h.add_theme_constant_override("separation", 16)
+	var v := VBoxContainer.new()
+	v.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	v.add_child(UI.label("UPDATE VERFÜGBAR · VERSION %s" % update_ver, 19, UI.glow(UI.GREEN, 1.3), "mono"))
+	v.add_child(UI.label("Du spielst Version %s. Die neue Version liegt auf GitHub bereit." % _app_version(), 15, UI.MUTED))
+	h.add_child(v)
+	var b := UI.button("HERUNTERLADEN", func(): OS.shell_open(update_url), true)
+	b.custom_minimum_size = Vector2(200, 48)
+	b.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	h.add_child(b)
+	panel.add_child(h)
+	update_slot.add_child(panel)

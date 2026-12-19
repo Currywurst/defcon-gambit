@@ -97,12 +97,17 @@ Spieleinstellungen auf dem eigenen Rechner gespeichert.
   Sekunden Zuschlag pro Zug). Gilt gegen HELIOS, zu zweit und online. Wer die Zeit überschreitet,
   verliert; kann der Gegner gar nicht mehr mattsetzen, ist es Remis.
 - **Online-Server:** öffentliches Relais oder eigener MQTT-Server.
-- **Grafik:** AUTO, HOCH, MITTEL oder NIEDRIG. Jede Stufe rendert die 3D-Szene mit einem festen
-  Pixelbudget: In einem normalen Fenster in voller Auflösung, auf großen Retina-Bildschirmen im
-  Vollbild mit geringerer Auflösung (Schrift und Oberfläche bleiben scharf). AUTO startet mit
-  HOCH und schaltet herunter – notfalls bis unter NIEDRIG –, wenn der Rechner die
-  Bildwiederholrate des Bildschirms nicht hält. Gemessen auf einem MacBook Pro M1 im
-  Retina-Vollbild: konstant 60 Bilder/s auf HOCH, auch in Kämpfen.
+- **Grafik:** AUTO, HOCH, MITTEL oder NIEDRIG. Gerendert wird immer in voller Auflösung, auch im
+  Retina-Vollbild. Schafft der Rechner die Bildwiederholrate des Bildschirms nicht, läuft das
+  Spiel gleichmäßig mit 30 Bildern/s. AUTO verzichtet zusätzlich auf Spiegelungen bzw.
+  Umgebungsverdeckung, bis die 30 sicher gehalten werden, und merkt sich das Ergebnis für den
+  nächsten Start. (MacBook Pro M1, Retina-Vollbild: MITTEL mit 30 Bildern/s.)
+
+### Updates
+
+Beim Start fragt das Spiel bei GitHub nach dem neuesten Release. Gibt es eine neuere Version,
+erscheint im Hauptmenü ein Hinweis mit dem Knopf HERUNTERLADEN, der die Release-Seite öffnet.
+Dabei wird nur die öffentliche Release-Liste gelesen, es werden keine Daten übertragen.
 
 ### Schachuhr am Brett
 
