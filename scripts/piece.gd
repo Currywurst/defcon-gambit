@@ -33,6 +33,8 @@ const HIT_TIME := 25.0 / 30.0
 ## Q: the two throwing motions (18, 21) · K: the sword reaches the target (22)
 const FX_FRAMES := {"P": [21, 24, 28], "B": [19, 28], "R": [22], "Q": [18, 21], "K": [22], "N": [25]}
 
+const Fx = preload("res://scripts/fx.gd")
+
 static var _mats := {}
 ## per piece type: weapon tip in the weapon bone's local space (measured from the mesh)
 static var _tips := {}
@@ -46,6 +48,7 @@ var skel: Skeleton3D
 var anim: AnimationPlayer
 var muzzle: Node3D
 var orbs: Array = []
+var orb_mod: SkeletonModifier3D   ## queen only: hides thrown orbs
 var t := 0.0
 var idle := true
 
@@ -99,6 +102,8 @@ func setup(piece_type: String, piece_color: String) -> void:
 			o.set_meta("bone", b)
 			add_child(o)
 			orbs.append(o)
+		orb_mod = preload("res://scripts/orb_hider.gd").new()
+		skel.add_child(orb_mod)
 	rotation.y = 0.0 if color == "w" else PI
 	# track the weapon after the animation has posed the skeleton (no one-frame lag)
 	skel.skeleton_updated.connect(func():
@@ -374,3 +379,29 @@ func shatter(from: Vector3, power := 1.0) -> void:
 		tw.tween_property(m2, "scale", Vector3.ONE * 0.01, 0.5)
 		tw.tween_callback(rb.queue_free)
 	queue_free()
+
+
+# ---------------------------------------------------------------- queen orbs
+
+func _orb_bone(i: int) -> int:
+	return skel.find_bone(orbs[i].get_meta("bone"))
+
+## The orb leaves the hand: it disappears from the model at once.
+func orb_throw(i: int) -> void:
+	if orb_mod:
+		orb_mod.scales[_orb_bone(i)] = 0.0
+
+## Both orbs grow back with a small flare.
+func orbs_return(fx_root: Node3D) -> void:
+	if orb_mod == null:
+		return
+	var c: Color = TEAM[color].glow
+	for i in orbs.size():
+		var b := _orb_bone(i)
+		if orb_mod.scales.get(b, 1.0) > 0.999:
+			continue
+		Fx.flash(fx_root, orbs[i].global_position, c, 4.0, 1.6, 0.5)
+		Fx.sparks(fx_root, orbs[i].global_position, c, 18, 1.2)
+		var tw := create_tween()
+		tw.tween_method(func(k: float): orb_mod.scales[b] = k, 0.0, 1.0, 0.55).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
+		await get_tree().create_timer(0.18).timeout

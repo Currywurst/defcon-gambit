@@ -97,10 +97,12 @@ Spieleinstellungen auf dem eigenen Rechner gespeichert.
   Sekunden Zuschlag pro Zug). Gilt gegen HELIOS, zu zweit und online. Wer die Zeit überschreitet,
   verliert; kann der Gegner gar nicht mehr mattsetzen, ist es Remis.
 - **Online-Server:** öffentliches Relais oder eigener MQTT-Server.
-- **Grafik:** AUTO, HOCH, MITTEL oder NIEDRIG. AUTO startet mit HOCH und schaltet eine Stufe
-  herunter, wenn der Rechner die Bildwiederholrate des Bildschirms nicht hält. MITTEL verzichtet
-  auf Spiegelungen und rendert mit 85 % Auflösung (FSR-Hochskalierung), NIEDRIG zusätzlich ohne
-  Umgebungsverdeckung mit 70 %.
+- **Grafik:** AUTO, HOCH, MITTEL oder NIEDRIG. Jede Stufe rendert die 3D-Szene mit einem festen
+  Pixelbudget: In einem normalen Fenster in voller Auflösung, auf großen Retina-Bildschirmen im
+  Vollbild mit geringerer Auflösung (Schrift und Oberfläche bleiben scharf). AUTO startet mit
+  HOCH und schaltet herunter – notfalls bis unter NIEDRIG –, wenn der Rechner die
+  Bildwiederholrate des Bildschirms nicht hält. Gemessen auf einem MacBook Pro M1 im
+  Retina-Vollbild: konstant 60 Bilder/s auf HOCH, auch in Kämpfen.
 
 ### Schachuhr am Brett
 

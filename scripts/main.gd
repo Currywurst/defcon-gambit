@@ -181,6 +181,7 @@ func _ready() -> void:
 	_build_world()
 	_build_hud()
 	_apply_settings()
+	get_window().size_changed.connect(_on_window_resized)
 	_spawn_all()
 	_prewarm_fx.call_deferred()
 	Sfx.ambient(false)  # no background noise or music
@@ -1265,9 +1266,16 @@ func _battle(att: Node3D, vic: Node3D) -> void:
 			for i in att.orbs.size():
 				await att.until_frame(fr[mini(i, fr.size() - 1)])
 				Sfx.play("orb")
-				Fx.lob(fx_root, att.orbs[i].global_position, vic.center(), col, 0.32, 0.4)
+				var op: Vector3 = att.orbs[i].global_position
+				att.orb_throw(i)
+				Fx.flash(fx_root, op, col, 3.0, 1.2, 0.15)
+				Fx.lob(fx_root, op, vic.center(), col, 0.32, 0.4)
 			await wait(0.42)
 			_impact(vic, att.global_position, col, 1.4)
+			# after the victory the orbs form again in her hands
+			await wait(0.7)
+			Sfx.play("spawn", 1.3)
+			await att.orbs_return(fx_root)
 		"K":
 			att.play("Attack", 0.08)
 			await att.until_frame(fr[0] - 4)
@@ -1770,8 +1778,14 @@ func _apply_settings() -> void:
 		board2d.visible = settings.view2d
 		board2d.queue_redraw()
 
-## HOCH: reflections, ambient occlusion, SMAA · MITTEL: no reflections, 85 % resolution (FSR)
-## NIEDRIG: no reflections / AO, FXAA, 70 % resolution (FSR)
+## Each level renders the 3D scene with at most this many pixels; the HUD always stays at full
+## resolution. Measured on a MacBook Pro M1 in Retina fullscreen (2880 × 1800 = 5.2 Mpx):
+## all effects at full resolution 27 fps, at half resolution per axis 73 fps – pixels cost far
+## more than the effects, so large/Retina screens render 3D at a lower scale (FSR upscaling).
+const GFX_BUDGET := {"hoch": 1.35e6, "mittel": 1.0e6, "niedrig": 0.7e6}
+
+## HOCH: reflections, ambient occlusion, SMAA · MITTEL: no reflections, FXAA
+## NIEDRIG: no reflections / AO, FXAA
 func _apply_graphics(level: String) -> void:
 	gfx_level = level
 	if world_env == null:
@@ -1781,18 +1795,32 @@ func _apply_graphics(level: String) -> void:
 	world_env.ssr_enabled = level == "hoch"
 	world_env.ssao_enabled = level != "niedrig"
 	vpt.screen_space_aa = Viewport.SCREEN_SPACE_AA_SMAA if level == "hoch" else Viewport.SCREEN_SPACE_AA_FXAA
-	vpt.scaling_3d_mode = Viewport.SCALING_3D_MODE_FSR if level != "hoch" else Viewport.SCALING_3D_MODE_BILINEAR
-	vpt.scaling_3d_scale = {"hoch": 1.0, "mittel": 0.85, "niedrig": 0.7}[level]
+	var px := float(vpt.get_visible_rect().size.x * vpt.get_visible_rect().size.y)
+	var win := get_window().size
+	px = maxf(px, float(win.x * win.y))
+	var budget: float = GFX_BUDGET[level]
+	if OS.get_environment("GFX_BUDGET_MUL") != "":   # test hook: simulate a slower machine
+		budget *= float(OS.get_environment("GFX_BUDGET_MUL"))
+	var sc := clampf(sqrt(budget / maxf(px, 1.0)), 0.4, 1.0)
+	vpt.scaling_3d_scale = sc
+	# FSR sharpens moderate upscaling; around half resolution (Retina) it costs ~3 ms and plain
+	# pixel doubling looks the same on a high-density screen
+	vpt.scaling_3d_mode = Viewport.SCALING_3D_MODE_FSR if sc < 0.95 and sc > 0.62 else Viewport.SCALING_3D_MODE_BILINEAR
+	if not perf_on:
+		print("GRAFIK %s: Fenster %dx%d, 3D-Auflösung %d %%" % [level, win.x, win.y, int(sc * 100)])
+
+func _on_window_resized() -> void:
+	_apply_graphics(gfx_level)
 
 ## AUTO: if the machine cannot keep up with the display for a few seconds, use the next lower level.
 func _gfx_watch(delta: float) -> void:
-	if settings.gfx != "auto" or gfx_level == "niedrig" or cinematic or perf_on or shot_mode:
+	if settings.gfx != "auto" or cinematic or perf_on or shot_mode or get_viewport().scaling_3d_scale <= 0.41 and gfx_level == "niedrig":
 		_gfx_acc = 0.0
 		_gfx_frames = 0
 		return
 	_gfx_acc += delta
 	_gfx_frames += 1
-	if _gfx_acc < 3.0:
+	if _gfx_acc < 2.0:
 		return
 	var avg := _gfx_acc / _gfx_frames
 	var target := 1.0 / maxf(30.0, minf(DisplayServer.screen_get_refresh_rate(), 120.0))
@@ -1801,9 +1829,16 @@ func _gfx_watch(delta: float) -> void:
 	_gfx_frames = 0
 	if _gfx_slow >= 2:
 		_gfx_slow = 0
-		var next: String = GFX_LEVELS[GFX_LEVELS.find(gfx_level) + 1]
-		print("GRAFIK AUTO: %.1f ms pro Bild -> %s" % [avg * 1000.0, next])
-		_apply_graphics(next)
+		if gfx_level != "niedrig":
+			var next: String = GFX_LEVELS[GFX_LEVELS.find(gfx_level) + 1]
+			print("GRAFIK AUTO: %.1f ms pro Bild -> %s" % [avg * 1000.0, next])
+			_apply_graphics(next)
+		else:
+			# lowest effects already: keep lowering the 3D resolution until it runs smoothly
+			var vpt := get_viewport()
+			vpt.scaling_3d_scale = maxf(0.4, vpt.scaling_3d_scale - 0.08)
+			vpt.scaling_3d_mode = Viewport.SCALING_3D_MODE_FSR if vpt.scaling_3d_scale > 0.62 else Viewport.SCALING_3D_MODE_BILINEAR
+			print("GRAFIK AUTO: %.1f ms pro Bild -> 3D-Auflösung %d %%" % [avg * 1000.0, int(vpt.scaling_3d_scale * 100)])
 
 func _toggle_2d() -> void:
 	settings.view2d = not settings.view2d
@@ -3124,6 +3159,23 @@ func _perf_run() -> void:
 		yaw += 0.02
 		await get_tree().process_frame
 	_perf_report("camera-orbit")
+	if OS.get_environment("PERFLEVELS") != "":
+		DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_DISABLED)
+		var lv: Array = OS.get_environment("PERFLEVELS").split(",")
+		for L in lv:
+			var parts: PackedStringArray = str(L).split(":")
+			_apply_graphics(parts[0])
+			if parts.size() > 1:
+				get_viewport().scaling_3d_scale = float(parts[1])
+			await wait(0.5)
+			perf_frames.clear()
+			t0 = Time.get_ticks_msec()
+			while Time.get_ticks_msec() - t0 < 4000:
+				yaw += 0.02
+				await get_tree().process_frame
+			_perf_report("level " + str(L))
+		get_tree().quit()
+		return
 
 	# a game with many captures and full battles, both sides played here
 	mode = "2p"
