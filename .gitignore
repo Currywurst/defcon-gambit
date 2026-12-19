@@ -9,3 +9,6 @@ assets/codex_run.log
 .DS_Store
 build/
 release/
+assets/codex_clock_run.log
+assets/codex_clock_run2.log
+assets/blender/* 2.blend

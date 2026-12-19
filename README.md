@@ -97,6 +97,18 @@ Spieleinstellungen auf dem eigenen Rechner gespeichert.
   Sekunden Zuschlag pro Zug). Gilt gegen HELIOS, zu zweit und online. Wer die Zeit überschreitet,
   verliert; kann der Gegner gar nicht mehr mattsetzen, ist es Remis.
 - **Online-Server:** öffentliches Relais oder eigener MQTT-Server.
+- **Grafik:** AUTO, HOCH, MITTEL oder NIEDRIG. AUTO startet mit HOCH und schaltet eine Stufe
+  herunter, wenn der Rechner die Bildwiederholrate des Bildschirms nicht hält. MITTEL verzichtet
+  auf Spiegelungen und rendert mit 85 % Auflösung (FSR-Hochskalierung), NIEDRIG zusätzlich ohne
+  Umgebungsverdeckung mit 70 %.
+
+### Schachuhr am Brett
+
+Ist eine Schachuhr eingestellt, steht hinter dem Brett eine 3D-Turnieruhr („CHRONO-7“, in Blender
+von GPT modelliert): Die Restzeiten laufen in den beiden Fenstern, das Lämpchen der Seite am Zug
+leuchtet, und nach jedem Zug drückt die ziehende Seite ihre Taste.
+
+![3D-Schachuhr hinter dem Brett](docs/screenshots/schachuhr-3d.jpg)
 
 ![2D-Brett mit Zugpfeil](docs/screenshots/brett-2d.jpg)
 

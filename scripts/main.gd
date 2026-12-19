@@ -61,9 +61,16 @@ var suggest_text := ""
 var arrow_root: Node3D
 var _arrow_shader: Shader
 
+# performance probe (--perf)
+var perf_on := false
+var perf_frames: Array = []
+var perf_tag := ""
+var perf_screens_us := 0
+var perf_last_pipe := 0
+
 # settings (user://settings.cfg)
 const SETTINGS_FILE := "user://settings.cfg"
-var settings := {"rotate": true, "view2d": false, "relay": "public", "url": "", "user": "", "pass": "", "clock": ""}
+var settings := {"rotate": true, "view2d": false, "relay": "public", "url": "", "user": "", "pass": "", "clock": "", "gfx": "auto"}
 var board2d: Control
 var arrow_sq := [-1, -1]
 var _font2d: Font
@@ -85,6 +92,13 @@ var clock_on := false
 var clock_inc := 0.0
 var clock_box: HBoxContainer
 var clock_lbls := {}
+# the 3D chess clock on the command table (assets/models/clock.glb, modelled by GPT in Blender)
+var clock3d: Node3D
+var clock_pivot: Node3D
+var clock_disp := {}     ## "w"/"b" -> Label3D on the display windows
+var clock_btn := {}      ## "w"/"b" -> [button, cap] meshes
+var clock_led := {}      ## "w"/"b" -> StandardMaterial3D of the side lamp
+var clock_side := 0.0
 var net_status := ""
 var online_box: VBoxContainer
 var online_status_lbl: Label
@@ -113,6 +127,12 @@ var ana_pv_key := ""
 var eval_hist := {}       ## ply -> white-relative eval in pawns
 var defcon_label: Label3D
 var _screen_t := 0.0
+var world_env: Environment
+const GFX_LEVELS := ["hoch", "mittel", "niedrig"]
+var gfx_level := "hoch"          ## level in use (AUTO may step down)
+var _gfx_acc := 0.0
+var _gfx_frames := 0
+var _gfx_slow := 0
 
 # HUD
 var hud: Control
@@ -160,7 +180,9 @@ func _ready() -> void:
 	engine.start()
 	_build_world()
 	_build_hud()
+	_apply_settings()
 	_spawn_all()
+	_prewarm_fx.call_deferred()
 	Sfx.ambient(false)  # no background noise or music
 	_show_menu()
 	_load_progress()
@@ -169,6 +191,12 @@ func _ready() -> void:
 		await get_tree().create_timer(1.0).timeout
 		print("ENGINECHECK available=%s path=%s" % [engine.available, engine.path_used])
 		get_tree().quit(0)
+		return
+	if "--fxcheck" in uargs:
+		_fx_check.call_deferred()
+		return
+	if "--perf" in uargs:
+		_perf_run.call_deferred()
 		return
 	if "--net-host" in uargs or "--net-join" in uargs:
 		shot_mode = true
@@ -203,6 +231,7 @@ func _build_world() -> void:
 	env.fog_density = 0.012
 	we.environment = env
 	add_child(we)
+	world_env = env
 
 	var sun := DirectionalLight3D.new()
 	sun.rotation_degrees = Vector3(-58, -35, 0)
@@ -210,6 +239,7 @@ func _build_world() -> void:
 	sun.light_color = Color(1.0, 0.95, 0.9)
 	sun.shadow_enabled = true
 	sun.directional_shadow_max_distance = 30.0
+	sun.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS
 	add_child(sun)
 	var spot := SpotLight3D.new()
 	spot.position = Vector3(0, 9, 0)
@@ -237,6 +267,9 @@ func _build_world() -> void:
 	# the war room itself: modelled in Blender (assets/models/warroom.glb), deck at y = -1
 	var room: Node3D = load("res://assets/models/warroom.glb").instantiate()
 	add_child(room)
+	# the room is huge (≈270k triangles); letting it cast shadows doubled the triangles per frame
+	for rm_i in room.find_children("*", "MeshInstance3D", true, false):
+		(rm_i as GeometryInstance3D).cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	var fb := StaticBody3D.new()
 	var fcs := CollisionShape3D.new()
 	fcs.shape = WorldBoundaryShape3D.new()
@@ -257,6 +290,7 @@ func _build_world() -> void:
 				lm.albedo_color = lm.albedo_color * Color(0.72, 0.74, 0.78)
 				lm.roughness = maxf(lm.roughness, 0.32)
 				(mi as MeshInstance3D).set_surface_override_material(si, lm)
+	_build_clock3d()
 	var floor_ring := MeshInstance3D.new()
 	var rm := TorusMesh.new()
 	rm.inner_radius = 8.55
@@ -635,6 +669,8 @@ func _orbit_pos() -> Vector3:
 	return Vector3(sin(yaw) * cos(pitch), sin(pitch), cos(yaw) * cos(pitch)) * d
 
 func _process(delta: float) -> void:
+	if perf_on:
+		_perf_frame(delta)
 	if not cinematic:
 		cam_pos = cam_pos.lerp(_orbit_pos(), minf(1.0, delta * 6.0))
 		cam_look = cam_look.lerp(Vector3(0, -0.3, 0), minf(1.0, delta * 6.0))
@@ -643,10 +679,13 @@ func _process(delta: float) -> void:
 	cam.h_offset = lerpf(cam.h_offset, 0.0 if cinematic else 1.35, minf(1.0, delta * 4.0))
 	cam.look_at_from_position(cam_pos + off, cam_look + off * 0.5)
 	_tick_clock(delta)
+	_gfx_watch(delta)
 	_screen_t += delta
 	if _screen_t > 0.7:
 		_screen_t = 0.0
+		var t0 := Time.get_ticks_usec()
 		_update_screens()
+		perf_screens_us = Time.get_ticks_usec() - t0
 	if defcon_label:
 		var lvl := _defcon()
 		var cols := [Color(2.4, 0.3, 0.2), Color(2.4, 0.9, 0.2), Color(2.4, 1.7, 0.4), Color(0.6, 2.2, 0.8), Color(0.4, 1.8, 2.2)]
@@ -829,6 +868,7 @@ func _start_game() -> void:
 		net.stop()
 	yaw = 0.0 if player_color == "w" else PI
 	_clock_setup(net.tc if mode == "online" else str(settings.clock))
+	_clock3d_side(0.0 if player_color == "w" else PI)
 	busy = false
 	thinking = false
 	selected = -1
@@ -902,6 +942,7 @@ func _execute(m: Dictionary) -> void:
 	last_move = [m.from, m.to]
 	if clock_on and (mode != "online" or mover[0] == player_color):
 		clock[mover[0]] += clock_inc
+	_clock3d_press(mover[0])
 	_comment(mover[0], vic != null)
 	busy = false
 	_next_turn()
@@ -938,6 +979,7 @@ func _next_turn() -> void:
 		if settings.rotate:
 			var target_yaw := 0.0 if logic.turn == "w" else PI
 			create_tween().tween_property(self, "yaw", target_yaw, 1.2).set_trans(Tween.TRANS_SINE)
+			_clock3d_side(target_yaw, 1.0)
 		if not lesson.is_empty():
 			_request_suggest()
 		elif engine.available and not engine.busy:
@@ -1143,6 +1185,10 @@ func _impact(vic: Node3D, from: Vector3, c: Color, power: float) -> void:
 	shake_amt = maxf(shake_amt, 0.07 * power)
 	vic.shatter(from, power)
 
+func _after(sec: float, f: Callable) -> void:
+	await wait(sec)
+	f.call()
+
 func _battle(att: Node3D, vic: Node3D) -> void:
 	var cine := battle_mode == "full"
 	var ap: Vector3 = att.position
@@ -1166,19 +1212,20 @@ func _battle(att: Node3D, vic: Node3D) -> void:
 	await att.face_point(vp, 0.15)
 	var col: Color = Piece.TEAM[att.color].glow
 	att.idle = false
+	var fr: Array = Piece.FX_FRAMES[att.type]
 	match att.type:
 		"P":
 			att.play("Attack", 0.08)
-			await wait(Piece.HIT_TIME - 0.45)
-			for i in 3:
+			for i in fr.size():
+				await att.until_frame(fr[i])
 				var from: Vector3 = att.muzzle.global_position
 				Fx.bolt(fx_root, from, vic.center(), col, 0.13)
 				Fx.flash(fx_root, from, col, 3.0, 1.5, 0.12)
 				Sfx.play("laser")
-				await wait(0.12)
-				Fx.sparks(fx_root, vic.center(), col, 14, 2.0)
-				vic.shake(0.03, 0.15)
-				await wait(0.06)
+				_after(0.13, func():
+					Fx.sparks(fx_root, vic.center(), col, 14, 2.0)
+					vic.shake(0.03, 0.15))
+			await wait(0.16)
 			_impact(vic, att.global_position, col, 0.9)
 		"N":
 			att.play("Attack", 0.08)
@@ -1186,7 +1233,7 @@ func _battle(att: Node3D, vic: Node3D) -> void:
 			var start: Vector3 = att.position
 			Sfx.play("servo", 0.6)
 			var tw2 := att.create_tween()
-			tw2.tween_method(func(k: float): att.position = start.lerp(vp, k * 0.75) + Vector3.UP * sin(k * PI) * 0.8, 0.0, 1.0, Piece.HIT_TIME - 0.35)
+			tw2.tween_method(func(k: float): att.position = start.lerp(vp, k * 0.75) + Vector3.UP * sin(k * PI) * 0.8, 0.0, 1.0, fr[0] / 30.0 - 0.35)
 			await tw2.finished
 			Sfx.play("thud")
 			_impact(vic, att.global_position, col, 1.3)
@@ -1194,17 +1241,18 @@ func _battle(att: Node3D, vic: Node3D) -> void:
 			back.tween_property(att, "position", start.lerp(vp, 0.55), 0.3).set_trans(Tween.TRANS_SINE)
 		"B":
 			att.play("Attack", 0.08)
-			await wait(Piece.HIT_TIME - 0.5)
+			await att.until_frame(fr[0])
 			Sfx.play("beam")
-			Fx.beam(fx_root, att.muzzle.global_position, vic.center(), col, 0.8)
+			var dur: float = (fr[1] - fr[0]) / 30.0 + 0.35
+			Fx.beam(fx_root, att.muzzle.global_position, vic.center(), col, dur, att.muzzle)
 			for i in 4:
-				await wait(0.16)
+				await wait(dur / 4.0)
 				Fx.sparks(fx_root, vic.center(), col, 16, 2.2)
 				vic.shake(0.04, 0.15)
 			_impact(vic, att.global_position, col, 1.1)
 		"R":
 			att.play("Attack", 0.08)
-			await wait(Piece.HIT_TIME - 0.5)
+			await att.until_frame(fr[0])
 			var from: Vector3 = att.muzzle.global_position
 			Sfx.play("cannon")
 			Fx.flash(fx_root, from, col, 10.0, 3.0, 0.2)
@@ -1214,18 +1262,17 @@ func _battle(att: Node3D, vic: Node3D) -> void:
 			_impact(vic, from, col, 1.6)
 		"Q":
 			att.play("Attack", 0.08)
-			await wait(Piece.HIT_TIME - 0.45)
-			for o in att.orbs:
+			for i in att.orbs.size():
+				await att.until_frame(fr[mini(i, fr.size() - 1)])
 				Sfx.play("orb")
-				Fx.lob(fx_root, o.global_position, vic.center(), col, 0.32, 0.4)
-				await wait(0.14)
-			await wait(0.3)
+				Fx.lob(fx_root, att.orbs[i].global_position, vic.center(), col, 0.32, 0.4)
+			await wait(0.42)
 			_impact(vic, att.global_position, col, 1.4)
 		"K":
 			att.play("Attack", 0.08)
-			await wait(Piece.HIT_TIME - 0.12)
+			await att.until_frame(fr[0] - 4)
 			Sfx.play("slash")
-			await wait(0.12)
+			await att.until_frame(fr[0])
 			Fx.sparks(fx_root, vic.center(), Color(1, 1, 1), 50, 4.0)
 			_impact(vic, att.global_position, col, 1.2)
 	att.idle = true
@@ -1714,6 +1761,7 @@ func _save_settings() -> void:
 	_apply_settings()
 
 func _apply_settings() -> void:
+	_apply_graphics(gfx_level if settings.gfx == "auto" else str(settings.gfx))
 	net.use_custom = settings.relay == "custom" and str(settings.url).strip_edges() != ""
 	net.custom_url = str(settings.url).strip_edges()
 	net.custom_user = str(settings.user)
@@ -1721,6 +1769,41 @@ func _apply_settings() -> void:
 	if board2d:
 		board2d.visible = settings.view2d
 		board2d.queue_redraw()
+
+## HOCH: reflections, ambient occlusion, SMAA · MITTEL: no reflections, 85 % resolution (FSR)
+## NIEDRIG: no reflections / AO, FXAA, 70 % resolution (FSR)
+func _apply_graphics(level: String) -> void:
+	gfx_level = level
+	if world_env == null:
+		return
+	var vpt := get_viewport()
+	vpt.msaa_3d = Viewport.MSAA_DISABLED
+	world_env.ssr_enabled = level == "hoch"
+	world_env.ssao_enabled = level != "niedrig"
+	vpt.screen_space_aa = Viewport.SCREEN_SPACE_AA_SMAA if level == "hoch" else Viewport.SCREEN_SPACE_AA_FXAA
+	vpt.scaling_3d_mode = Viewport.SCALING_3D_MODE_FSR if level != "hoch" else Viewport.SCALING_3D_MODE_BILINEAR
+	vpt.scaling_3d_scale = {"hoch": 1.0, "mittel": 0.85, "niedrig": 0.7}[level]
+
+## AUTO: if the machine cannot keep up with the display for a few seconds, use the next lower level.
+func _gfx_watch(delta: float) -> void:
+	if settings.gfx != "auto" or gfx_level == "niedrig" or cinematic or perf_on or shot_mode:
+		_gfx_acc = 0.0
+		_gfx_frames = 0
+		return
+	_gfx_acc += delta
+	_gfx_frames += 1
+	if _gfx_acc < 3.0:
+		return
+	var avg := _gfx_acc / _gfx_frames
+	var target := 1.0 / maxf(30.0, minf(DisplayServer.screen_get_refresh_rate(), 120.0))
+	_gfx_slow = _gfx_slow + 1 if avg > target * 1.1 else 0
+	_gfx_acc = 0.0
+	_gfx_frames = 0
+	if _gfx_slow >= 2:
+		_gfx_slow = 0
+		var next: String = GFX_LEVELS[GFX_LEVELS.find(gfx_level) + 1]
+		print("GRAFIK AUTO: %.1f ms pro Bild -> %s" % [avg * 1000.0, next])
+		_apply_graphics(next)
 
 func _toggle_2d() -> void:
 	settings.view2d = not settings.view2d
@@ -1734,6 +1817,11 @@ func _show_settings() -> void:
 	_menu_title("EINSTELLUNGEN", UI.GOLD)
 	menu_box.add_child(_opt_row("ANSICHT", [["3D", "3d"], ["2D VON OBEN", "2d"]], "2d" if settings.view2d else "3d", func(x):
 		settings.view2d = x == "2d"
+		_save_settings()))
+	menu_box.add_child(_opt_row("GRAFIK", [["AUTO", "auto"], ["HOCH", "hoch"], ["MITTEL", "mittel"], ["NIEDRIG", "niedrig"]], str(settings.gfx), func(x):
+		settings.gfx = x
+		if x == "auto":
+			gfx_level = "hoch"
 		_save_settings()))
 	menu_box.add_child(_opt_row("BRETT DREHEN", [["AN", "on"], ["AUS", "off"]], "on" if settings.rotate else "off", func(x):
 		settings.rotate = x == "on"
@@ -2196,6 +2284,7 @@ func _tick_clock(delta: float) -> void:
 		_time_over(c)
 
 func _update_clock_labels() -> void:
+	_update_clock3d()
 	if clock_lbls.is_empty():
 		return
 	for c in ["w", "b"]:
@@ -2781,6 +2870,40 @@ func _net_selftest(is_host: bool) -> void:
 
 func _autoshot() -> void:
 	await wait(1.5)
+	if OS.get_environment("CLOCKSHOT") != "":
+		mode = "2p"
+		_start_game()
+		_clock_setup("5+3")
+		clock.w = 187000.0
+		clock.b = 15400.0
+		_update_clock_labels()
+		await wait(1.0)
+		_shot("14_clock3d")
+		pitch = deg_to_rad(30)
+		yaw = 0.25
+		dist = 7.5
+		_clock3d_press("w")
+		await wait(1.4)
+		_shot("15_clock3d_close")
+		get_tree().quit()
+		return
+	if OS.get_environment("CLOCKSHOT") != "":
+		mode = "2p"
+		_start_game()
+		_clock_setup("5+3")
+		clock.w = 187000.0
+		clock.b = 15400.0
+		_update_clock_labels()
+		await wait(1.0)
+		_shot("14_clock3d")
+		pitch = deg_to_rad(30)
+		yaw = 0.25
+		dist = 7.5
+		_clock3d_press("w")
+		await wait(1.4)
+		_shot("15_clock3d_close")
+		get_tree().quit()
+		return
 	_shot("1_menu")
 	mode = "2p"
 	_start_game()
@@ -2898,6 +3021,22 @@ func _autoshot() -> void:
 	clock.b = 15400.0
 	await wait(0.4)
 	_shot("13_clock")
+	settings.view2d = false
+	_apply_settings()
+	clock.w = 187000.0
+	_update_clock_labels()
+	await wait(0.8)
+	_shot("14_clock3d")
+	var keep_cam := [pitch, yaw, dist]
+	pitch = deg_to_rad(34)
+	yaw = 0.45
+	dist = 8.5
+	_clock3d_press("w")
+	await wait(1.4)
+	_shot("15_clock3d_close")
+	pitch = keep_cam[0]
+	yaw = keep_cam[1]
+	dist = keep_cam[2]
 	_clock_setup("")
 	_clear_arrow()
 	settings.view2d = false
@@ -2916,3 +3055,258 @@ func _can_mate(side: String) -> bool:
 			"B", "N":
 				minors += 1
 	return minors >= 2
+
+
+# ================================================================= performance probe
+
+func _pipelines() -> int:
+	var n := 0
+	for m in [Performance.PIPELINE_COMPILATIONS_CANVAS, Performance.PIPELINE_COMPILATIONS_MESH,
+			Performance.PIPELINE_COMPILATIONS_SURFACE, Performance.PIPELINE_COMPILATIONS_DRAW, Performance.PIPELINE_COMPILATIONS_SPECIALIZATION]:
+		n += int(Performance.get_monitor(m))
+	return n
+
+func _perf_frame(delta: float) -> void:
+	var pipe := _pipelines()
+	var vp := get_viewport().get_viewport_rid()
+	perf_frames.append({"gpu": RenderingServer.viewport_get_measured_render_time_gpu(vp), "cpu": RenderingServer.viewport_get_measured_render_time_cpu(vp) + Performance.get_monitor(Performance.TIME_PROCESS) * 1000.0, "ms": delta * 1000.0, "tag": perf_tag, "eng": engine.busy, "scr": perf_screens_us,
+		"pipe": pipe - perf_last_pipe, "draw": Performance.get_monitor(Performance.RENDER_TOTAL_DRAW_CALLS_IN_FRAME),
+		"prim": Performance.get_monitor(Performance.RENDER_TOTAL_PRIMITIVES_IN_FRAME)})
+	perf_last_pipe = pipe
+	perf_screens_us = 0
+
+func _perf_report(title: String) -> void:
+	var f := perf_frames.slice(30)   # skip warm-up
+	if f.is_empty():
+		return
+	var ms: Array = f.map(func(x): return x.ms)
+	ms.sort()
+	var sum := 0.0
+	for v in ms:
+		sum += v
+	var spikes := f.filter(func(x): return x.ms > 40.0)
+	var gsum := 0.0
+	var csum := 0.0
+	for x in f:
+		gsum += x.gpu
+		csum += x.cpu
+	print("PERF %s gpu_avg=%.1fms cpu_avg=%.1fms" % [title, gsum / f.size(), csum / f.size()])
+	var draws: Array = f.map(func(x): return x.draw)
+	draws.sort()
+	var prims: Array = f.map(func(x): return x.prim)
+	prims.sort()
+	print("PERF %s frames=%d avg=%.1fms (%.0f fps) p50=%.1f p95=%.1f p99=%.1f max=%.1f spikes>40ms=%d draw_p50=%d prim_p50=%d" % [
+		title, f.size(), sum / f.size(), 1000.0 * f.size() / sum, ms[ms.size() / 2], ms[int(ms.size() * 0.95)], ms[int(ms.size() * 0.99)], ms[-1],
+		spikes.size(), draws[draws.size() / 2], prims[prims.size() / 2]])
+	for x in spikes:
+		print("  SPIKE %.0fms tag=%s engine=%s screens=%dus pipelines=%d draws=%d" % [x.ms, x.tag, x.eng, x.scr, x.pipe, x.draw])
+	perf_frames.clear()
+
+func _perf_run() -> void:
+	RenderingServer.viewport_set_measure_render_time(get_viewport().get_viewport_rid(), true)
+	print("PERF display refresh=%.0fHz vsync=%d window=%s" % [DisplayServer.screen_get_refresh_rate(), DisplayServer.window_get_vsync_mode(), get_window().size])
+	await wait(1.0)
+	perf_on = true
+	perf_last_pipe = _pipelines()
+	perf_tag = "menu"
+	await wait(3.0)
+	_perf_report("menu")
+	mode = "ai"
+	battle_mode = "full"
+	_start_game()
+	perf_tag = "idle"
+	await wait(5.0)
+	_perf_report("board-idle")
+	# orbit the camera for a while
+	perf_tag = "orbit"
+	var t0 := Time.get_ticks_msec()
+	while Time.get_ticks_msec() - t0 < 5000:
+		yaw += 0.02
+		await get_tree().process_frame
+	_perf_report("camera-orbit")
+
+	# a game with many captures and full battles, both sides played here
+	mode = "2p"
+	_start_game()
+	var seq := ["e2e4", "d7d5", "e4d5", "d8d5", "b1c3", "d5a5", "d2d4", "c7c6", "g1f3", "c8g4", "f1e2", "g4f3", "e2f3", "e7e5", "d4e5", "a5e5", "c1e3", "e5e3", "f2e3"]
+	for u in seq:
+		var m = logic.find_uci(u)
+		if m == null:
+			print("PERF illegal ", u)
+			break
+		perf_tag = "move " + u + (" BATTLE" if logic.board[m.to] != "" else "")
+		await _execute(m)
+		perf_tag = "after " + u
+		await wait(0.6)
+	_perf_report("game-with-battles")
+	# second round of the same battles: are the spikes gone once shaders are compiled?
+	_start_game()
+	for u in seq:
+		var m = logic.find_uci(u)
+		if m == null:
+			break
+		perf_tag = "move2 " + u + (" BATTLE" if logic.board[m.to] != "" else "")
+		await _execute(m)
+		await wait(0.6)
+	_perf_report("game-repeat")
+	get_tree().quit()
+
+
+## Every effect once, hidden inside the table while the menu is shown, so their shaders are
+## compiled before the first battle instead of stalling the frame of the first hit.
+func _prewarm_fx() -> void:
+	var p := Vector3(0, -0.6, 0)
+	var c := Color(0.25, 0.85, 1.0)
+	Fx.beam(fx_root, p, p + Vector3(0.5, 0, 0), c, 0.4)
+	Fx.bolt(fx_root, p, p + Vector3(0.5, 0, 0), c, 0.2)
+	Fx.lob(fx_root, p, p + Vector3(0.5, 0, 0), c, 0.3, 0.2)
+	Fx.flash(fx_root, p, c, 1.0, 1.0, 0.3)
+	Fx.sparks(fx_root, p, c, 10, 1.0)
+	Fx.fireball(fx_root, p, c, 0.3)
+	Fx.shockwave(fx_root, Vector3(0, -0.6, 0), c, 0.5)
+
+
+## Debug: one capture per attacker type, a white marker on the computed weapon tip,
+## and a burst of screenshots through the attack (shots/fx_<type>_<n>.png).
+func _fx_check() -> void:
+	await wait(1.0)
+	menu_root.visible = false
+	battle_mode = "full"
+	mode = "2p"
+	var cases := [["P", "4k3/8/8/3p4/4P3/8/8/4K3 w - - 0 1", "e4d5"], ["B", "4k3/8/8/8/8/2p5/8/B3K3 w - - 0 1", "a1c3"],
+		["R", "4k3/8/8/8/8/p7/8/R3K3 w - - 0 1", "a1a3"], ["Q", "4k3/8/8/8/3p4/8/8/3QK3 w - - 0 1", "d1d4"],
+		["N", "4k3/8/8/8/8/2p5/8/1N2K3 w - - 0 1", "b1c3"], ["K", "4k3/8/8/8/8/8/3p4/4K3 w - - 0 1", "e1d2"]]
+	if OS.get_environment("FXBOLT") != "":
+		_start_game()
+		pitch = deg_to_rad(25)
+		await wait(1.0)
+		Fx.bolt(fx_root, Vector3(-2, 0.8, 0), Vector3(2, 0.8, 0), Color(0.25, 0.85, 1.0), 30.0)
+		Fx.bolt(fx_root, Vector3(-2, 0.8, 1.5), Vector3(2, 1.6, -1.5), Color(1, 0.33, 0.1), 30.0)
+		await wait(1.5)
+		_shot("fx_boltstatic")
+		get_tree().quit()
+		return
+	for c in cases:
+		if OS.get_environment("FX") != "" and not c[0] in OS.get_environment("FX"):
+			continue
+		_start_game()
+		logic.load_fen(c[1])
+		_spawn_all()
+		await wait(0.6)
+		var m = logic.find_uci(c[2])
+		var att: Node3D = pieces[m.from]
+		var mk := MeshInstance3D.new()
+		var sm := SphereMesh.new()
+		sm.radius = 0.03
+		sm.height = 0.06
+		mk.mesh = sm
+		mk.material_override = Fx.glow_mat(Color.WHITE, 8.0)
+		att.muzzle.add_child(mk)
+		var done := [false]
+		if OS.get_environment("FXSLOW") != "":
+			Engine.time_scale = float(OS.get_environment("FXSLOW"))
+		var run := func():
+			await _execute(m)
+			done[0] = true
+		run.call()
+		var t0 := Time.get_ticks_msec()
+		var k := 0
+		var nshots := int(OS.get_environment("FXN")) if OS.get_environment("FXN") != "" else 24 if OS.get_environment("FXSLOW") != "" else 14
+		var gap := 0.3 if OS.get_environment("FXSLOW") != "" else 0.1
+		while not done[0] and k < nshots:
+			await get_tree().create_timer(gap, true, false, true).timeout
+			if cinematic and Time.get_ticks_msec() - t0 > 700 / Engine.time_scale and (OS.get_environment("FXSLOW") == "" or Time.get_ticks_msec() - t0 > 3800):
+				_shot("fx_%s_%02d" % [c[0], k])
+				k += 1
+		while not done[0]:
+			await wait(0.2)
+		print("FXCHECK %s shots=%d tip=%s" % [c[0], k, Piece._tips.get(c[0])])
+	get_tree().quit()
+
+
+# ================================================================= 3D chess clock
+
+func _build_clock3d() -> void:
+	clock_pivot = Node3D.new()      # turns with the player's side of the board
+	add_child(clock_pivot)
+	clock3d = load("res://assets/models/clock.glb").instantiate()
+	clock_pivot.add_child(clock3d)
+	clock3d.scale = Vector3.ONE * 0.68
+	# on the table behind the board, facing the player (the side panel covers the right side)
+	clock3d.position = Vector3(-1.7, -0.184, -5.45)
+	clock3d.rotation_degrees.y = 0.0
+	for mi in clock3d.find_children("*", "MeshInstance3D", true, false):
+		(mi as GeometryInstance3D).cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+	var front: Node3D = clock3d.find_child("FrontAssembly", true, false)
+	for c in ["w", "b"]:
+		var up := "W" if c == "w" else "B"
+		var anchor: Node3D = clock3d.find_child("Display" + up, true, false)
+		var l := Label3D.new()
+		l.font = UI.font("mono")
+		l.font_size = 160
+		l.outline_size = 0
+		l.pixel_size = 0.0021
+		l.modulate = Piece.TEAM[c].glow * 2.2
+		l.shaded = false
+		l.double_sided = false
+		l.render_priority = 2
+		l.text = "-:--"
+		front.add_child(l)
+		l.position = anchor.position + Vector3(0, 0.0, 0.012)
+		clock_disp[c] = l
+		var b: Node3D = clock3d.find_child("Button" + up, true, false)
+		var cap: Node3D = clock3d.find_child("ButtonCap" + up, true, false)
+		clock_btn[c] = [b, cap, b.position.y, cap.position.y if cap else 0.0]
+		var led: MeshInstance3D = clock3d.find_child("Led" + up, true, false)
+		if led:
+			var m := (led.mesh.surface_get_material(0) as StandardMaterial3D).duplicate() as StandardMaterial3D
+			led.set_surface_override_material(0, m)
+			clock_led[c] = m
+	clock_pivot.visible = false
+
+func _update_clock3d() -> void:
+	if clock_pivot == null:
+		return
+	clock_pivot.visible = clock_on and not settings.view2d
+	if not clock_pivot.visible:
+		return
+	for c in ["w", "b"]:
+		var ms: float = clock[c]
+		var secs := int(ceil(ms / 1000.0))
+		var txt := "%d:%02d" % [secs / 60, secs % 60] if ms >= 10000.0 else "%.1f" % (ms / 1000.0)
+		var l: Label3D = clock_disp[c]
+		if l.text != txt:
+			l.text = txt
+		var running: bool = game_active and logic.turn == c
+		var col: Color = Color(1.0, 0.2, 0.12) if ms < 20000.0 else Piece.TEAM[c].glow
+		l.modulate = col * (2.6 if running else 0.9)
+		if clock_led.has(c):
+			var m: StandardMaterial3D = clock_led[c]
+			m.emission_energy_multiplier = 4.0 if running else 0.15
+
+## The side that just moved presses its button.
+func _clock3d_press(c: String) -> void:
+	if not clock_on or not clock_btn.has(c):
+		return
+	var e: Array = clock_btn[c]
+	for i in 2:
+		var n: Node3D = e[i]
+		if n == null:
+			continue
+		var y0: float = e[2 + i]
+		var tw := n.create_tween()
+		tw.tween_property(n, "position:y", y0 - 0.06, 0.06)
+		tw.tween_property(n, "position:y", y0, 0.18).set_trans(Tween.TRANS_SINE)
+	Sfx.play("click", 1.4)
+
+## Keeps the clock on the player's side of the table (turns with the board in 2-player mode).
+func _clock3d_side(target_yaw: float, dur := 0.0) -> void:
+	if clock_pivot == null:
+		return
+	if dur <= 0.0:
+		clock_pivot.rotation.y = target_yaw
+		return
+	var tw := clock_pivot.create_tween()
+	tw.tween_property(clock3d, "scale", Vector3.ONE * 0.01, dur * 0.4)
+	tw.tween_callback(func(): clock_pivot.rotation.y = target_yaw)
+	tw.tween_property(clock3d, "scale", Vector3.ONE * 0.68, dur * 0.4).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)

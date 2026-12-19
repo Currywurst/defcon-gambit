@@ -95,7 +95,8 @@ static func lob(root: Node3D, from: Vector3, to: Vector3, c: Color, dur := 0.5, 
 	tw.tween_callback(n.queue_free)
 	return tw
 
-static func beam(root: Node3D, from: Vector3, to: Vector3, c: Color, dur := 0.8) -> Tween:
+## `src` (optional): a node the beam stays attached to while the shooter keeps moving.
+static func beam(root: Node3D, from: Vector3, to: Vector3, c: Color, dur := 0.8, src: Node3D = null) -> Tween:
 	var n := _node(root, (from + to) * 0.5)
 	var length := from.distance_to(to)
 	_axis(n, to - from)
@@ -110,7 +111,13 @@ static func beam(root: Node3D, from: Vector3, to: Vector3, c: Color, dur := 0.8)
 	tw.tween_method(func(k: float):
 		var pulse := 1.0 + 0.14 * sin(113.0 * k) + 0.08 * sin(211.0 * k)
 		var width := 0.002 + pulse * smoothstep(0.0, 0.09, k) * (1.0 - smoothstep(0.78, 1.0, k))
-		n.scale = Vector3(width, 1.0, width)
+		var stretch := 1.0
+		if src and is_instance_valid(src):
+			var f := src.global_position
+			n.global_position = (f + to) * 0.5
+			_axis(n, to - f)
+			stretch = f.distance_to(to) / maxf(length, 0.001)
+		n.scale = Vector3(width, stretch, width)
 		core.scale = Vector3(pulse, 1.0, pulse)
 		light.light_energy = width * 3.0
 	, 0.0, 1.0, dur)
