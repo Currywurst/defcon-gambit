@@ -9,11 +9,12 @@ extends Node
 ##
 ## Topics:  defcon-gambit/v1/<CODE>/host   {"id", "host_color"}
 ##          defcon-gambit/v1/<CODE>/sync   {"id"}            (ask the other side for its state)
-##          defcon-gambit/v1/<CODE>/w|b    {"id", "moves": [...uci], "resign"}
+##          defcon-gambit/v1/<CODE>/w|b    {"id", "game", "moves": [...uci], "clock": {"w","b"} ms,
+##                                          "resign", "flag" (time over), "rematch"}
 
 signal status_changed(text: String)
 signal opponent_joined(my_color: String)
-signal opponent_state(moves: Array, resigned: bool)
+signal opponent_state(state: Dictionary)
 signal opponent_presence(online: bool)
 
 ## Public relays. The first character of a game code selects one, so both players use the same.
@@ -36,6 +37,7 @@ var custom_user := ""
 var custom_pass := ""
 
 var code := ""
+var tc := ""              ## time control chosen by the host, e.g. "5+3" ("" = no clock)
 var role := ""            ## "host" or "guest"
 var my_color := ""
 var my_id := ""
@@ -70,10 +72,11 @@ func _ready() -> void:
 # ---------------------------------------------------------------- public API
 
 ## Host: create a new game. Returns the code to share (formatted XXXX-XXXX).
-func host(color: String, first_broker := 0) -> String:
+func host(color: String, first_broker := 0, time_control := "") -> String:
 	stop()
 	role = "host"
 	my_color = color
+	tc = time_control
 	if use_custom and custom_url != "":
 		_broker = CUSTOM
 		_host_scan = false
@@ -98,6 +101,7 @@ func join(raw: String) -> String:
 		return "Das ist kein gültiger Code."
 	stop()
 	role = "guest"
+	tc = ""
 	code = c
 	_broker = b
 	_host_scan = false
@@ -106,11 +110,20 @@ func join(raw: String) -> String:
 	_open()
 	return ""
 
-func send_moves(moves: Array, resigned := false) -> void:
+## Publishes this side's full state (moves, clocks, flags) for the current game.
+func send_state(state: Dictionary) -> void:
 	if my_color == "":
 		return
-	_last_state = {"id": my_id, "moves": moves, "resign": resigned, "v": 1}
+	_last_state = state.duplicate(true)
+	_last_state["id"] = my_id
+	_last_state["v"] = 2
 	_publish(_topic(my_color), JSON.stringify(_last_state), true)
+
+## Rematch: both sides swap colours and keep the connection.
+func swap_colors() -> void:
+	# old states stay retained but carry an older game number and are ignored
+	my_color = "b" if my_color == "w" else "w"
+	_last_state = {}
 
 ## Leave the game and wipe its retained messages from the relay.
 func stop() -> void:
@@ -310,7 +323,7 @@ func _process(delta: float) -> void:
 				if not _last_state.is_empty():
 					_publish(_topic(my_color), JSON.stringify(_last_state), true)
 				elif role == "guest" and my_color != "":
-					send_moves([])
+					send_state({"game": 0, "moves": []})
 	elif st == 2:
 		_fail()
 		return
@@ -361,7 +374,7 @@ func _on_connack(rc: int) -> void:
 		_publish(_topic(my_color), JSON.stringify(_last_state), true)
 
 func _announce() -> void:
-	_publish(_topic("host"), JSON.stringify({"id": my_id, "host_color": my_color, "v": 1}), true)
+	_publish(_topic("host"), JSON.stringify({"id": my_id, "host_color": my_color, "tc": tc, "v": 2}), true)
 
 func _on_message(topic: String, payload: PackedByteArray) -> void:
 	if not topic.begins_with(TOPIC_ROOT + code + "/"):
@@ -385,8 +398,9 @@ func _on_message(topic: String, payload: PackedByteArray) -> void:
 				return
 			opp_id = str(d.id)
 			my_color = "b" if hc == "w" else "w"
+			tc = str(d.get("tc", ""))
 			_last_opp = _now()
-			send_moves([])
+			send_state({"game": 0, "moves": []})
 			status_changed.emit("Gegner gefunden!")
 			opponent_joined.emit(my_color)
 		return
@@ -403,9 +417,8 @@ func _on_message(topic: String, payload: PackedByteArray) -> void:
 	elif str(d.id) != opp_id:
 		return  # someone else on this code – ignore
 	_last_opp = _now()
-	var mv = d.get("moves", [])
-	if typeof(mv) == TYPE_ARRAY:
-		opponent_state.emit(mv, bool(d.get("resign", false)))
+	if typeof(d.get("moves", [])) == TYPE_ARRAY:
+		opponent_state.emit(d)
 
 # ---------------------------------------------------------------- MQTT framing
 

@@ -63,7 +63,7 @@ var _arrow_shader: Shader
 
 # settings (user://settings.cfg)
 const SETTINGS_FILE := "user://settings.cfg"
-var settings := {"rotate": true, "view2d": false, "relay": "public", "url": "", "user": "", "pass": ""}
+var settings := {"rotate": true, "view2d": false, "relay": "public", "url": "", "user": "", "pass": "", "clock": ""}
 var board2d: Control
 var arrow_sq := [-1, -1]
 var _font2d: Font
@@ -71,8 +71,20 @@ var _glyphs_ok := true
 
 # online duel
 var net: Node
-var net_pending: Array = []
-var net_resigned := false
+var net_pending := {}      ## latest state the opponent published
+var online_round := 0      ## rematches count up; both sides must agree
+var my_rematch := false
+var opp_rematch := false
+var my_flag := false       ## I lost on time (online)
+var end_info := {}         ## last end-of-game modal, rebuilt when the rematch status changes
+
+# chess clock
+const TIME_CONTROLS := [["OHNE UHR", ""], ["BLITZ 3+2", "3+2"], ["5+3", "5+3"], ["SCHNELL 10+5", "10+5"], ["15+10", "15+10"]]
+var clock := {"w": 0.0, "b": 0.0}   ## remaining milliseconds
+var clock_on := false
+var clock_inc := 0.0
+var clock_box: HBoxContainer
+var clock_lbls := {}
 var net_status := ""
 var online_box: VBoxContainer
 var online_status_lbl: Label
@@ -134,9 +146,8 @@ func _ready() -> void:
 			online_status_lbl.text = t)
 	net.opponent_joined.connect(_on_net_joined)
 	_load_settings()
-	net.opponent_state.connect(func(moves, resigned):
-		net_pending = moves
-		net_resigned = resigned
+	net.opponent_state.connect(func(st):
+		net_pending = st
 		_net_try_apply())
 	net.opponent_presence.connect(func(_on): _update_hud())
 	engine.info.connect(_on_info)
@@ -631,6 +642,7 @@ func _process(delta: float) -> void:
 	var off := Vector3(randf_range(-1, 1), randf_range(-1, 1), randf_range(-1, 1)) * shake_amt
 	cam.h_offset = lerpf(cam.h_offset, 0.0 if cinematic else 1.35, minf(1.0, delta * 4.0))
 	cam.look_at_from_position(cam_pos + off, cam_look + off * 0.5)
+	_tick_clock(delta)
 	_screen_t += delta
 	if _screen_t > 0.7:
 		_screen_t = 0.0
@@ -808,11 +820,15 @@ func _start_game() -> void:
 		player_color = "w"
 	if mode == "online":
 		player_color = net.my_color
-		net_pending = []
-		net_resigned = false
+		net_pending = {}
+		my_rematch = false
+		opp_rematch = false
+		my_flag = false
+		end_info = {}
 	elif net.active:
 		net.stop()
 	yaw = 0.0 if player_color == "w" else PI
+	_clock_setup(net.tc if mode == "online" else str(settings.clock))
 	busy = false
 	thinking = false
 	selected = -1
@@ -884,6 +900,8 @@ func _execute(m: Dictionary) -> void:
 		np.scale = Vector3.ONE * 0.1
 		np.create_tween().tween_property(np, "scale", Vector3.ONE, 0.5).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
 	last_move = [m.from, m.to]
+	if clock_on and (mode != "online" or mover[0] == player_color):
+		clock[mover[0]] += clock_inc
 	_comment(mover[0], vic != null)
 	busy = false
 	_next_turn()
@@ -906,7 +924,7 @@ func _next_turn() -> void:
 	_refresh_marks()
 	_update_hud()
 	if mode == "online":
-		net.send_moves(logic.uci_moves)
+		_net_send()
 	var st: String = logic.status()
 	if st != "":
 		_game_end(st)
@@ -946,7 +964,10 @@ func _engine_move() -> void:
 		if engine.busy:
 			engine.cancel()
 			await wait(0.1)
-		engine.go(logic.uci_moves, _movetime(), "play", logic.start_fen)
+		var mt := _movetime()
+		if clock_on:
+			mt = clampi(int(clock[logic.turn] / 40.0 + clock_inc * 0.6), 150, mt)
+		engine.go(logic.uci_moves, mt, "play", logic.start_fen)
 	else:
 		var gid := game_id
 		await wait(0.5)
@@ -1090,12 +1111,7 @@ func _game_end(st: String) -> void:
 		text = "%s.\n\n[color=#ffd27a]HELIOS:[/color] Niemand verliert. Eine seltene, vernünftige Lösung." % why.get(st, "Remis")
 		Sfx.play("helios")
 	text += "\n\n[color=#93a3b5]%d Züge · %s[/color]" % [logic.san_moves.size(), " ".join(PackedStringArray(logic.san_moves.slice(-6).map(_de)))]
-	if mode == "online":
-		_modal(title, text, col, [["ONLINE-MENÜ", func():
-			_online_leave()
-			_show_online()], ["HAUPTMENÜ", _online_leave]])
-	else:
-		_modal(title, text, col, [["NEUE PARTIE", _start_game], ["MENÜ", _show_menu]])
+	_end_modal(title, text, col)
 	_update_hud()
 
 func _king_falls(color: String) -> void:
@@ -1417,6 +1433,19 @@ func _build_hud() -> void:
 	v.add_child(opp_lbl)
 	think_lbl = UI.label("", 15, UI.MUTED, "mono")
 	v.add_child(think_lbl)
+	clock_box = HBoxContainer.new()
+	clock_box.add_theme_constant_override("separation", 8)
+	for c in ["w", "b"]:
+		var pc := PanelContainer.new()
+		pc.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		var l := UI.label("", 21, UI.TEXT, "mono")
+		l.clip_text = true
+		l.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		pc.add_child(l)
+		clock_box.add_child(pc)
+		clock_lbls[c] = l
+	clock_box.visible = false
+	v.add_child(clock_box)
 
 	v.add_child(UI.header("DEFCON"))
 	var row := HBoxContainer.new()
@@ -1713,6 +1742,12 @@ func _show_settings() -> void:
 	hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	menu_box.add_child(hint)
 	menu_box.add_child(_opt_row("KÄMPFE", [["KINOREIF", "full"], ["SCHNELL", "short"], ["AUS", "off"]], battle_mode, func(x): battle_mode = x))
+	menu_box.add_child(_opt_row("SCHACHUHR", TIME_CONTROLS, str(settings.clock), func(x):
+		settings.clock = x
+		_save_settings()))
+	var ch := UI.label("Schachuhr: Minuten pro Spieler + Sekunden Zuschlag pro Zug. Gilt gegen HELIOS, zu zweit und online (dort bestimmt sie, wer das Spiel erstellt).", 15, UI.MUTED)
+	ch.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	menu_box.add_child(ch)
 	menu_box.add_child(UI.header("ONLINE-SERVER", UI.GOLD))
 	menu_box.add_child(_opt_row("SERVER", [["ÖFFENTLICHES RELAIS", "public"], ["EIGENER MQTT-SERVER", "custom"]], settings.relay, func(x):
 		settings.relay = x
@@ -1951,7 +1986,7 @@ func _show_online() -> void:
 	crow.add_child(spacer)
 	var create := UI.button("CODE ERZEUGEN", func():
 		var c: String = pick[0] if pick[0] != "r" else ["w", "b"].pick_random()
-		net.host(c)
+		net.host(c, 0, str(settings.clock))
 		_show_online_wait(), true)
 	create.custom_minimum_size = Vector2(220, 44)
 	crow.add_child(create)
@@ -2036,23 +2071,36 @@ func _on_net_joined(_my_color: String) -> void:
 	_start_game()
 	_say("Verbindung steht. Zwei Menschen, ein Brett. Ich sehe nur zu.")
 
-## Applies the opponent's latest move once nothing is animating.
+## Applies the opponent's latest state (move, resignation, time, rematch) once nothing is animating.
 func _net_try_apply() -> void:
-	if mode != "online" or not game_active:
+	if mode != "online" or net_pending.is_empty():
 		return
-	if net_resigned:
-		game_active = false
-		net_resigned = false
-		Sfx.play("win")
-		_modal("SIEG", "Dein Gegner hat aufgegeben.", UI.GREEN, [["ONLINE-MENÜ", func():
-			_online_leave()
-			_show_online()], ["HAUPTMENÜ", _online_leave]])
-		_update_hud()
+	var d := net_pending
+	var g := int(d.get("game", 0))
+	# rematch handshake for the game that just ended
+	if not game_active and g == online_round and bool(d.get("rematch", false)) and not opp_rematch:
+		opp_rematch = true
+		if my_rematch:
+			_start_rematch()
+		else:
+			_end_modal_refresh()
+		return
+	# the opponent already started the rematch (we may have missed their request)
+	if not game_active and g == online_round + 1 and my_rematch:
+		_start_rematch()
+		return
+	if not game_active or g != online_round:
+		return
+	if bool(d.get("resign", false)):
+		_online_over("SIEG", "Dein Gegner hat aufgegeben.", UI.GREEN, "win")
+		return
+	if bool(d.get("flag", false)):
+		_time_over(Logic.other(player_color))
 		return
 	if busy or thinking or logic.turn == player_color:
 		return
 	var mine: Array = logic.uci_moves
-	var theirs := net_pending
+	var theirs: Array = d.get("moves", [])
 	if theirs.size() != mine.size() + 1:
 		return
 	for i in mine.size():
@@ -2060,19 +2108,153 @@ func _net_try_apply() -> void:
 			return
 	var m = logic.find_uci(str(theirs[-1]))
 	if m != null:
+		var opp := Logic.other(player_color)
+		var ck = d.get("clock", {})
+		if clock_on and typeof(ck) == TYPE_DICTIONARY and ck.has(opp):
+			clock[opp] = float(ck[opp])
 		_execute(m)
 
+func _net_send(extra := {}) -> void:
+	var st := {"game": online_round, "moves": logic.uci_moves.duplicate(), "clock": {"w": int(clock.w), "b": int(clock.b)},
+		"rematch": my_rematch, "flag": my_flag}
+	st.merge(extra, true)
+	net.send_state(st)
+
 func _online_resign() -> void:
-	net.send_moves(logic.uci_moves, true)
-	game_active = false
-	Sfx.play("lose")
-	_modal("AUFGEGEBEN", "Du hast das Online-Duell aufgegeben.", UI.RED, [["ONLINE-MENÜ", func():
-		_online_leave()
-		_show_online()], ["HAUPTMENÜ", _online_leave]])
+	_net_send({"resign": true})
 	menu_root.visible = false
+	_online_over("AUFGEGEBEN", "Du hast das Online-Duell aufgegeben.", UI.RED, "lose")
+
+func _online_over(title: String, text: String, col: Color, sfx: String) -> void:
+	game_active = false
+	Sfx.play(sfx)
+	_end_modal(title, text, col)
+	_update_hud()
+
+## End-of-game window; online it offers a rematch.
+func _end_modal(title: String, text: String, col: Color) -> void:
+	end_info = {"title": title, "text": text, "col": col}
+	if mode != "online":
+		_modal(title, text, col, [["NEUE PARTIE", _start_game], ["MENÜ", _show_menu]])
+		return
+	var t := text
+	if my_rematch:
+		t += "\n\n[color=#4fd8d0]Revanche angefragt – warte auf deinen Gegner …[/color]"
+	elif opp_rematch:
+		t += "\n\n[color=#ffd27a]Dein Gegner möchte eine Revanche![/color]"
+	var buttons := []
+	if not my_rematch:
+		buttons.append(["REVANCHE (FARBEN TAUSCHEN)", _ask_rematch])
+	buttons.append(["ONLINE-MENÜ", func():
+		_online_leave()
+		_show_online()])
+	buttons.append(["HAUPTMENÜ", _online_leave])
+	_modal(title, t, col, buttons)
+
+func _end_modal_refresh() -> void:
+	if not end_info.is_empty() and modal_root.visible:
+		_end_modal(end_info.title, end_info.text, end_info.col)
+
+func _ask_rematch() -> void:
+	my_rematch = true
+	_net_send()
+	if opp_rematch:
+		_start_rematch()
+	else:
+		_end_modal_refresh()
+
+func _start_rematch() -> void:
+	online_round += 1
+	net.swap_colors()
+	_start_game()
+	_net_send()
+	_say("Revanche. Diesmal mit vertauschten Farben.")
+
+# ================================================================= chess clock
+
+func _clock_setup(tc: String) -> void:
+	clock_on = tc != "" and lesson.is_empty()
+	if clock_on:
+		var mins := float(tc.get_slice("+", 0))
+		clock_inc = float(tc.get_slice("+", 1)) * 1000.0
+		clock = {"w": mins * 60000.0, "b": mins * 60000.0}
+	if clock_box:
+		clock_box.visible = clock_on
+	_update_clock_labels()
+
+func _tick_clock(delta: float) -> void:
+	if not clock_on or not game_active or busy or cinematic or not lesson.is_empty():
+		return
+	if menu_root.visible and mode != "online":
+		return  # paused while the menu is open (not possible online)
+	var c: String = logic.turn
+	clock[c] = maxf(0.0, clock[c] - delta * 1000.0)
+	_update_clock_labels()
+	if clock[c] <= 0.0:
+		if mode == "online" and c != player_color:
+			return  # the opponent reports their own time-out
+		_time_over(c)
+
+func _update_clock_labels() -> void:
+	if clock_lbls.is_empty():
+		return
+	for c in ["w", "b"]:
+		var ms: float = clock[c]
+		var secs := int(ceil(ms / 1000.0))
+		var txt := "%d:%02d" % [secs / 60, secs % 60]
+		if ms < 10000.0:
+			txt = "%.1f" % (ms / 1000.0)
+		var l: Label = clock_lbls[c]
+		l.text = ("WEISS " if c == "w" else "SCHWARZ ") + txt
+		var running: bool = game_active and logic.turn == c
+		var col := UI.TEXT if running else UI.MUTED
+		if ms < 20000.0:
+			col = UI.RED
+		l.add_theme_color_override("font_color", col)
+		var pc := l.get_parent() as PanelContainer
+		var edge := (UI.TEAL if c == "w" else UI.ORANGE) if running else UI.LINE
+		pc.add_theme_stylebox_override("panel", UI.sb(Color(0.04, 0.07, 0.1, 0.9), edge, 2 if running else 1, 4, 6.0))
+
+## `loser` ran out of time. With nothing left to mate, the opponent only draws.
+func _time_over(loser: String) -> void:
+	if not game_active:
+		return
+	game_active = false
+	clock[loser] = 0.0
+	_update_clock_labels()
+	var winner := Logic.other(loser)
+	var can_mate: bool = _can_mate(winner)
+	var who := "WEISS" if loser == "w" else "SCHWARZ"
+	if mode == "online" and loser == player_color:
+		my_flag = true
+		_net_send()
+	var title := ""
+	var text := ""
+	var col := UI.TEAL
+	var sfx := "helios"
+	if not can_mate:
+		title = "REMIS"
+		text = "Die Zeit von %s ist abgelaufen – aber der Gegner kann nicht mehr mattsetzen." % who
+	elif mode == "2p":
+		title = "ZEIT ABGELAUFEN · %s GEWINNT" % ("WEISS" if winner == "w" else "SCHWARZ")
+		text = "Die Uhr von %s ist abgelaufen." % who
+		sfx = "win"
+	elif winner == player_color:
+		title = "SIEG AUF ZEIT"
+		text = "Die Zeit deines Gegners ist abgelaufen." if mode == "online" else "[color=#ffd27a]HELIOS:[/color] Meine Uhr ist abgelaufen. Ein Rechenfehler, den ich nicht wiederholen werde."
+		col = UI.GREEN
+		sfx = "win"
+	else:
+		title = "ZEIT ABGELAUFEN"
+		text = "Deine Zeit ist abgelaufen." if mode == "online" else "[color=#ffd27a]HELIOS:[/color] Ihre Zeit ist abgelaufen. Ich hätte gewartet – die Regeln nicht."
+		col = UI.RED
+		sfx = "lose"
+	Sfx.play(sfx)
+	_end_modal(title, text, col)
 	_update_hud()
 
 func _online_leave() -> void:
+	online_round = 0
 	net.stop()
 	game_active = false
 	mode = "ai"
@@ -2514,7 +2696,7 @@ func _net_selftest(is_host: bool) -> void:
 	await wait(0.5)
 	if is_host:
 		_shot("n_%s_1_lobby" % who)
-		net.host("w")
+		net.host("w", 0, "3+2")
 		_show_online_wait()
 		while not net.connected:
 			await wait(0.2)
@@ -2530,7 +2712,9 @@ func _net_selftest(is_host: bool) -> void:
 			if FileAccess.file_exists(code_file):
 				code = FileAccess.get_file_as_string(code_file).strip_edges()
 		DirAccess.remove_absolute(code_file)
-		net.join(code)
+		var je: String = net.join(code)
+		if je != "":
+			print("NETTEST %s JOIN ERROR %s" % [who, je])
 		_show_online_wait()
 		await wait(0.3)
 		_shot("n_%s_2_joining" % who)
@@ -2560,7 +2744,39 @@ func _net_selftest(is_host: bool) -> void:
 			break
 	await wait(0.6)
 	_shot("n_%s_9_end" % who)
-	print("NETTEST %s finished moves=%s status=%s" % [who, " ".join(PackedStringArray(logic.uci_moves)), logic.status()])
+	print("NETTEST %s finished moves=%s status=%s result=%s clock=%s" % [who, " ".join(PackedStringArray(logic.uci_moves)), logic.status(), end_info.get("title", "?"), clock])
+	# ---- rematch with swapped colours
+	if not is_host:
+		await wait(2.0)   # host asks first, guest sees the request
+		_shot("n_%s_10_rematch_request" % who)
+	var old_color := player_color
+	_ask_rematch()
+	t0 = Time.get_ticks_msec()
+	while not (online_round == 1 and game_active):
+		await wait(0.2)
+		if Time.get_ticks_msec() - t0 > 40000:
+			print("NETTEST %s FAIL rematch" % who)
+			get_tree().quit(1)
+			return
+	print("NETTEST %s rematch round=%d color %s -> %s clock=%s" % [who, online_round, old_color, player_color, clock])
+	# ---- game 2: two moves, then White lets the clock run out
+	var line2 := ["d2d4", "d7d5"]
+	while game_active and Time.get_ticks_msec() - t0 < 120000:
+		await wait(0.4)
+		if not _human_turn():
+			continue
+		if logic.uci_moves.size() < line2.size():
+			await wait(0.6)
+			_execute(logic.find_uci(line2[logic.uci_moves.size()]))
+		elif player_color == "w" and clock.w > 3000.0:
+			clock.w = 2500.0
+	for i in 40:
+		await wait(0.25)
+		if modal_root.visible:
+			break
+	await wait(0.6)
+	_shot("n_%s_11_timeout" % who)
+	print("NETTEST %s game2 result=%s clock=%s" % [who, end_info.get("title", "?"), clock])
 	get_tree().quit(0)
 
 func _autoshot() -> void:
@@ -2678,7 +2894,25 @@ func _autoshot() -> void:
 	_arrow(logic.name_sq("d2"), logic.name_sq("d4"))
 	await wait(0.4)
 	_shot("12_2d_arrow")
+	_clock_setup("5+3")
+	clock.b = 15400.0
+	await wait(0.4)
+	_shot("13_clock")
+	_clock_setup("")
 	_clear_arrow()
 	settings.view2d = false
 	_apply_settings()
 	get_tree().quit()
+
+## FIDE: a side that runs out of time only loses if the opponent could still mate at all.
+func _can_mate(side: String) -> bool:
+	var minors := 0
+	for p in logic.board:
+		if p == "" or p[0] != side:
+			continue
+		match p[1]:
+			"P", "Q", "R":
+				return true
+			"B", "N":
+				minors += 1
+	return minors >= 2

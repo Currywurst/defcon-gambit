@@ -62,6 +62,12 @@ Schachzüge laufen. Jedes Spiel prüft die Züge des Gegners nach den Schachrege
 Verbindung ab, verbindet es sich neu und holt den Stand nach. Im Online-Duell sind Tipp und
 Zugrücknahme abgeschaltet.
 
+**Schachuhr online:** Die Zeitkontrolle legt fest, wer das Spiel erstellt (Einstellung
+SCHACHUHR). Mit jedem Zug werden die Restzeiten mitgeschickt.
+
+**Revanche:** Nach Partieende auf **REVANCHE (FARBEN TAUSCHEN)** klicken. Sobald beide zugestimmt
+haben, startet die nächste Partie mit getauschten Farben – ohne neuen Code.
+
 ### Eigener MQTT-Server
 
 Wer die öffentlichen Relais nicht nutzen möchte, trägt unter **EINSTELLUNGEN → ONLINE-SERVER →
@@ -87,6 +93,9 @@ Spieleinstellungen auf dem eigenen Rechner gespeichert.
   Umschalten jederzeit mit der Taste **V** oder dem Knopf **2D / 3D**.
 - **Brett drehen:** Bei *Zwei Spieler* dreht sich das Brett zur Seite, die am Zug ist, oder bleibt stehen.
 - **Kämpfe:** kinoreif, schnell oder aus.
+- **Schachuhr:** ohne Uhr, Blitz 3+2, 5+3, Schnellschach 10+5 oder 15+10 (Minuten pro Spieler +
+  Sekunden Zuschlag pro Zug). Gilt gegen HELIOS, zu zweit und online. Wer die Zeit überschreitet,
+  verliert; kann der Gegner gar nicht mehr mattsetzen, ist es Remis.
 - **Online-Server:** öffentliches Relais oder eigener MQTT-Server.
 
 ![2D-Brett mit Zugpfeil](docs/screenshots/brett-2d.jpg)

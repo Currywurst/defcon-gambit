@@ -1,4 +1,6 @@
 extends SceneTree
+var got_a := []
+var got_b := []
 ## Two clients meet on the public relay and exchange moves.
 const Net = preload("res://scripts/net.gd")
 var A
@@ -14,8 +16,8 @@ func _initialize() -> void:
 	B.status_changed.connect(func(t): print("B: ", t))
 	A.opponent_joined.connect(func(c): print("A joined as ", c))
 	B.opponent_joined.connect(func(c): print("B joined as ", c))
-	A.opponent_state.connect(func(m, r): print("A got ", m))
-	B.opponent_state.connect(func(m, r): print("B got ", m))
+	A.opponent_state.connect(func(d): print("A got ", d.moves); got_a.append(d.moves.size()))
+	B.opponent_state.connect(func(d): print("B got ", d.moves); got_b.append(d.moves.size()))
 	var url := OS.get_environment("URL")
 	if url != "":
 		for n in [A, B]:
@@ -40,10 +42,13 @@ func _run() -> void:
 		await create_timer(0.2).timeout
 		if Time.get_ticks_msec() - t0 > 45000:
 			print("FAIL join"); quit(1); return
-	A.send_moves(["e2e4"])
+	A.send_state({"game": 0, "moves": ["e2e4"]})
 	await create_timer(2.0).timeout
-	B.send_moves(["e2e4", "e7e5"])
+	B.send_state({"game": 0, "moves": ["e2e4", "e7e5"]})
 	await create_timer(2.0).timeout
+	if not (1 in got_b and 2 in got_a):
+		print("FAIL moves not delivered"); quit(1); return
+	print("PASS")
 	print("ELAPSED ", (Time.get_ticks_msec() - t0) / 1000.0)
 	A.stop(); B.stop()
 	await create_timer(0.5).timeout
