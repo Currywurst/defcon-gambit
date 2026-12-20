@@ -72,7 +72,7 @@ var perf_last_pipe := 0
 
 # settings (user://settings.cfg)
 const SETTINGS_FILE := "user://settings.cfg"
-var settings := {"rotate": true, "view2d": false, "relay": "public", "url": "", "user": "", "pass": "", "clock": "", "gfx": "auto", "auto_lvl": "hoch", "auto_cap": 0, "voice": true, "name": "", "style": "std"}
+var settings := {"rotate": true, "view2d": false, "relay": "public", "url": "", "user": "", "pass": "", "clock": "", "gfx": "auto", "auto_lvl": "hoch", "auto_cap": 0, "name": "", "style": "std", "film": true}
 var board2d: Control
 var arrow_sq := [-1, -1]
 var _font2d: Font
@@ -127,6 +127,14 @@ var lobby_box: VBoxContainer
 var room_node: Node3D
 var board_node: Node3D
 var _vec_mats := {}         ## cached materials of the VEKTOR 1983 style
+var post_mat: ShaderMaterial   ## screen look: colour, vignette; grain/scanlines only in battles
+var _film := 0.0               ## 0 = calm (thinking), 1 = battle look
+var _rim_mats := {}
+var _push_tw: Tween
+var scorches := []             ## [decal, ply]
+var cam_attr: CameraAttributesPractical
+var room_probe: ReflectionProbe
+var aberr_rect: ColorRect
 var review_text: RichTextLabel
 
 # ---- update check: asks GitHub for the newest release once per start
@@ -279,7 +287,30 @@ func _build_world() -> void:
 	env.fog_enabled = true
 	env.fog_light_color = Color(0.04, 0.06, 0.1)
 	env.fog_density = 0.012
+	# colour grading: cool teal shadows, slightly warm highlights, a touch more contrast
+	env.adjustment_enabled = true
+	env.adjustment_contrast = 1.07
+	env.adjustment_saturation = 1.06
+	var grad := Gradient.new()
+	grad.set_color(0, Color(0.0, 0.018, 0.035))
+	grad.set_color(1, Color(1.0, 0.975, 0.93))
+	grad.add_point(0.5, Color(0.49, 0.505, 0.52))
+	var gt := GradientTexture1D.new()
+	gt.gradient = grad
+	gt.width = 256
+	env.adjustment_color_correction = gt
 	we.environment = env
+	# a static reflection of the room for the glossy board (rendered once)
+	var probe := ReflectionProbe.new()
+	probe.update_mode = ReflectionProbe.UPDATE_ONCE
+	probe.size = Vector3(30, 12, 30)
+	probe.position = Vector3(0, 2.5, 0)
+	probe.box_projection = true
+	probe.intensity = 0.55
+	probe.name = "RoomProbe"
+	probe.visible = false        # only on HOCH (costs ~4 ms in Retina fullscreen on an M1)
+	add_child(probe)
+	room_probe = probe
 	add_child(we)
 	world_env = env
 
@@ -339,10 +370,20 @@ func _build_world() -> void:
 			var sm := bm.surface_get_material(si) as BaseMaterial3D
 			if sm and sm.resource_name == "LightSquare":
 				var lm := sm.duplicate() as BaseMaterial3D
-				lm.albedo_color = lm.albedo_color * Color(0.72, 0.74, 0.78)
-				lm.roughness = maxf(lm.roughness, 0.32)
+				lm.albedo_color = lm.albedo_color * Color(0.74, 0.76, 0.79)
+				lm.roughness = 0.2
+				lm.metallic = 0.08
+				lm.metallic_specular = 0.6
 				(mi as MeshInstance3D).set_surface_override_material(si, lm)
+			elif sm and sm.resource_name == "DarkSquare":
+				var dm := sm.duplicate() as BaseMaterial3D
+				dm.albedo_color = dm.albedo_color * Color(0.8, 0.85, 0.9)
+				dm.roughness = 0.11
+				dm.metallic = 0.35
+				dm.metallic_specular = 0.7
+				(mi as MeshInstance3D).set_surface_override_material(si, dm)
 	_build_clock3d()
+	_build_grid_lines()
 	var floor_ring := MeshInstance3D.new()
 	var rm := TorusMesh.new()
 	rm.inner_radius = 8.55
@@ -655,6 +696,7 @@ func _spawn(sq: int, code: String) -> Node3D:
 	var p := Piece.new()
 	p.setup(code[1], code[0])
 	pieces_root.add_child(p)
+	_dress_piece(p)
 	if settings.style == "vector":
 		_vector_piece(p)
 	p.position = sq_pos(sq)
@@ -662,6 +704,10 @@ func _spawn(sq: int, code: String) -> Node3D:
 	return p
 
 func _spawn_all() -> void:
+	for sc in scorches:
+		if is_instance_valid(sc[0]):
+			sc[0].queue_free()
+	scorches.clear()
 	for c in pieces_root.get_children():
 		c.queue_free()
 	pieces = {}
@@ -734,6 +780,11 @@ func _process(delta: float) -> void:
 	cam.look_at_from_position(cam_pos + off, cam_look + off * 0.5)
 	_tick_clock(delta)
 	_gfx_watch(delta)
+	if post_mat:
+		var target := 1.0 if cinematic and bool(settings.film) else 0.0
+		_film = move_toward(_film, target, delta / maxf(Engine.time_scale, 0.01) * 1.6)
+		post_mat.set_shader_parameter("film", _film)
+		post_mat.set_shader_parameter("calm", 1.0 if bool(settings.film) else 0.0)
 	_screen_t += delta
 	if _screen_t > 0.7:
 		_screen_t = 0.0
@@ -751,6 +802,7 @@ func _process(delta: float) -> void:
 
 func cine_to(pos: Vector3, look: Vector3, dur: float) -> void:
 	cinematic = true
+	_dof(pos.distance_to(look))
 	for pnl in [side_panel, lesson_card]:
 		if pnl:
 			create_tween().tween_property(pnl, "modulate:a", 0.08, 0.35)
@@ -760,6 +812,9 @@ func cine_to(pos: Vector3, look: Vector3, dur: float) -> void:
 	await tw.finished
 
 func cine_back(dur: float) -> void:
+	if _push_tw and _push_tw.is_valid():
+		_push_tw.kill()
+	_dof(0.0)
 	var tw := create_tween().set_parallel(true).set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_IN_OUT)
 	tw.tween_property(self, "cam_pos", _orbit_pos(), dur)
 	tw.tween_property(self, "cam_look", Vector3(0, -0.3, 0), dur)
@@ -1070,6 +1125,7 @@ func _comment(by: String, captured: bool) -> void:
 		_say(L_H_CAPT.pick_random() if helios else L_P_CAPT.pick_random())
 
 func _next_turn() -> void:
+	_age_scorches()
 	_refresh_marks()
 	_update_hud()
 	if lesson.is_empty() and mode != "online" and game_active and logic.status() == "":
@@ -1312,6 +1368,22 @@ func _impact(vic: Node3D, from: Vector3, c: Color, power: float) -> void:
 	Fx.sparks(fx_root, p, c, int(70 * power), 4.5 * power)
 	Fx.shockwave(fx_root, p, c, 2.2 * power)
 	shake_amt = maxf(shake_amt, 0.07 * power)
+	var blob := vic.get_node_or_null("ContactShadow")
+	if blob:
+		blob.visible = false
+	_scorch(vic.position, c)
+	if cinematic and bool(settings.film):
+		if aberr_rect:
+			var amat := aberr_rect.material as ShaderMaterial
+			aberr_rect.visible = true
+			var ab := create_tween().set_ignore_time_scale(true)
+			ab.tween_method(func(v: float): amat.set_shader_parameter("aberr", v), 1.0, 0.0, 0.55)
+			ab.tween_callback(func(): aberr_rect.visible = false)
+		if is_equal_approx(Engine.time_scale, 1.0):
+			Engine.time_scale = 0.3
+			get_tree().create_timer(0.38, true, false, true).timeout.connect(func():
+				if is_equal_approx(Engine.time_scale, 0.3):
+					Engine.time_scale = 1.0)
 	vic.shatter(from, power)
 
 func _after(sec: float, f: Callable) -> void:
@@ -1335,6 +1407,9 @@ func _battle(att: Node3D, vic: Node3D) -> void:
 		if dir.dot((-side).cross(Vector3.UP)) < 0.0:
 			side = -side
 		await cine_to(mid + side * 2.9 + Vector3.UP * 1.6 - dir * 1.1, mid + Vector3.UP * 0.35, 0.7)
+		# slow dolly towards the action while the fight runs
+		_push_tw = create_tween().set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_OUT)
+		_push_tw.tween_property(self, "cam_pos", cam_pos.lerp(cam_look, 0.18), 3.0)
 	vic.face_point(ap)
 	if d > reach + 0.05:
 		await att.walk_to(stand)
@@ -1417,8 +1492,6 @@ func _battle(att: Node3D, vic: Node3D) -> void:
 # ================================================================= HUD
 
 func _say(text: String) -> void:
-	if not shot_mode:
-		Sfx.speak(text)
 	if helios_lbl == null:
 		return
 	helios_lbl.text = "[color=#ffd27a]›› [/color]" + text
@@ -1573,6 +1646,7 @@ func _keybar(items: Array) -> Control:
 	return plate
 
 func _build_hud() -> void:
+	_build_post()
 	var layer := CanvasLayer.new()
 	add_child(layer)
 	hud = Control.new()
@@ -1776,11 +1850,6 @@ func _toggle_view() -> void:
 	pitch = deg_to_rad(86.0) if pitch < deg_to_rad(80.0) else deg_to_rad(52.0)
 
 func _modal(title: String, body: String, col: Color, buttons: Array) -> void:
-	var hi := body.find("HELIOS:[/color] ")
-	if hi >= 0 and not shot_mode:
-		var said := body.substr(hi + 16)
-		said = said.get_slice("\n", 0)
-		Sfx.speak(said)
 	for c in modal_box.get_children():
 		modal_box.remove_child(c)
 		c.queue_free()
@@ -1939,7 +2008,6 @@ func _save_settings() -> void:
 	_apply_settings()
 
 func _apply_settings() -> void:
-	Sfx.voice_on = bool(settings.voice)
 	_apply_style()
 	if settings.gfx == "auto":
 		gfx_level = str(settings.auto_lvl)
@@ -1967,6 +2035,8 @@ func _apply_graphics(level: String) -> void:
 	var vpt := get_viewport()
 	vpt.msaa_3d = Viewport.MSAA_DISABLED
 	world_env.ssr_enabled = level == "hoch"
+	if room_probe:
+		room_probe.visible = level == "hoch"
 	world_env.ssao_enabled = level != "niedrig"
 	vpt.screen_space_aa = Viewport.SCREEN_SPACE_AA_SMAA if level == "hoch" else Viewport.SCREEN_SPACE_AA_FXAA
 	vpt.scaling_3d_mode = Viewport.SCALING_3D_MODE_BILINEAR
@@ -2054,14 +2124,12 @@ func _show_settings() -> void:
 		_set_fps_cap(0)
 		_gfx_slow = 0
 		_save_settings()))
+	menu_box.add_child(_opt_row("FILMLOOK", [["AN (NUR IN KÄMPFEN)", "an"], ["AUS", "aus"]], "an" if bool(settings.film) else "aus", func(x):
+		settings.film = x == "an"
+		_save_settings()))
 	menu_box.add_child(_opt_row("STIL", [["STANDARD", "std"], ["VEKTOR 1983", "vector"]], str(settings.style), func(x):
 		settings.style = x
 		_save_settings()))
-	menu_box.add_child(_opt_row("HELIOS-STIMME", [["AN", "on"], ["AUS", "off"]], "on" if settings.voice else "off", func(x):
-		settings.voice = x == "on"
-		_save_settings()
-		if settings.voice:
-			Sfx.speak("Ich beobachte.")))
 	menu_box.add_child(_opt_row("BRETT DREHEN", [["AN", "on"], ["AUS", "off"]], "on" if settings.rotate else "off", func(x):
 		settings.rotate = x == "on"
 		_save_settings()))
@@ -4522,13 +4590,19 @@ func _vector_piece(p: Node3D) -> void:
 	var solid := _vec_mat("solid", c, 1.1, 0.04).duplicate() as ShaderMaterial
 	solid.next_pass = _vec_mat("wire", c, 1.5)
 	for mi in p.find_children("*", "MeshInstance3D", true, false):
+		if mi.name == "ContactShadow":
+			continue
 		(mi as MeshInstance3D).material_override = solid
+		(mi as MeshInstance3D).material_overlay = null
 
 func _apply_style() -> void:
 	if room_node == null:
 		return
 	var vec: bool = settings.style == "vector"
 	var green := Color(0.2, 0.95, 0.4)
+	var gl := get_node_or_null("GridLines")
+	if gl:
+		gl.visible = not vec
 	for mi in room_node.find_children("*", "MeshInstance3D", true, false):
 		(mi as MeshInstance3D).material_override = _vec_mat("solid", green, 0.22, 0.004) if vec else null
 	for mi in board_node.find_children("*", "MeshInstance3D", true, false):
@@ -4543,7 +4617,10 @@ func _apply_style() -> void:
 			_vector_piece(p)
 		else:
 			for mi in p.find_children("*", "MeshInstance3D", true, false):
+				if mi.name == "ContactShadow":
+					continue
 				(mi as MeshInstance3D).material_override = null
+				(mi as MeshInstance3D).material_overlay = _rim_mats.get(p.color)
 	if world_env:
 		if not world_env.has_meta("glow0"):
 			world_env.set_meta("glow0", world_env.glow_intensity)
@@ -4860,3 +4937,211 @@ func _feature_test() -> void:
 	Meta.clear_game()
 	print("FT DONE")
 	get_tree().quit()
+
+
+# ================================================================= polish: screen look, board, battle camera
+
+const POST_SHADER := """
+shader_type canvas_item;
+// drawn on top of the 3D view without reading it back: darkening and grain as a thin overlay
+uniform float film = 0.0;    // 0 while the player thinks, 1 in battle scenes
+uniform float calm = 1.0;    // the always-on part: a soft vignette only
+float hash(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+void fragment() {
+	vec2 d = SCREEN_UV - 0.5;
+	float r2 = dot(d * vec2(1.0, 0.8), d * vec2(1.0, 0.8));
+	float dark = smoothstep(0.12, 0.55, r2) * 0.42 * calm;
+	dark = mix(dark, smoothstep(0.05, 0.45, r2) * 0.62, film);
+	if (film > 0.001) {
+		float sl = 0.5 + 0.5 * sin(FRAGCOORD.y * 3.14159 * 0.5);
+		float g = hash(floor(FRAGCOORD.xy * 0.5) + fract(TIME) * 91.7);
+		// scanlines and grain only darken a little, so the picture stays clean
+		dark = 1.0 - (1.0 - dark) * (1.0 - sl * 0.035 * film) * (1.0 - g * 0.035 * film);
+	}
+	COLOR = vec4(0.0, 0.0, 0.0, dark);
+}
+"""
+
+const ABERR_SHADER := """
+shader_type canvas_item;
+uniform sampler2D screen_tex : hint_screen_texture, filter_linear;
+uniform float aberr = 0.0;
+void fragment() {
+	vec2 o = (SCREEN_UV - 0.5) * 0.012 * aberr;
+	COLOR = vec4(texture(screen_tex, SCREEN_UV + o).r, texture(screen_tex, SCREEN_UV).g, texture(screen_tex, SCREEN_UV - o).b, 1.0);
+}
+"""
+
+func _build_post() -> void:
+	var layer := CanvasLayer.new()
+	layer.layer = -1
+	add_child(layer)
+	# colour split on impact: reads the screen, so it only exists for half a second
+	aberr_rect = ColorRect.new()
+	aberr_rect.set_anchors_preset(Control.PRESET_FULL_RECT)
+	aberr_rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var ash := Shader.new()
+	ash.code = ABERR_SHADER
+	var am := ShaderMaterial.new()
+	am.shader = ash
+	aberr_rect.material = am
+	aberr_rect.visible = false
+	layer.add_child(aberr_rect)
+	var rect := ColorRect.new()
+	rect.set_anchors_preset(Control.PRESET_FULL_RECT)
+	rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var sh := Shader.new()
+	sh.code = POST_SHADER
+	post_mat = ShaderMaterial.new()
+	post_mat.shader = sh
+	post_mat.set_shader_parameter("calm", 1.0 if bool(settings.film) else 0.0)
+	rect.material = post_mat
+	layer.add_child(rect)
+
+const GRID_SHADER := """
+shader_type spatial;
+render_mode unshaded, blend_add, depth_draw_never, cull_disabled, shadows_disabled;
+uniform vec4 col : source_color = vec4(0.25, 0.8, 1.0, 1.0);
+uniform float energy = 0.32;
+varying vec3 wp;
+void vertex() { wp = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz; }
+void fragment() {
+	vec2 g = wp.xz + vec2(4.0);
+	vec2 dd = abs(fract(g + 0.5) - 0.5);          // distance to the nearest square edge
+	vec2 w = fwidth(g) * 1.2;
+	float line = max(1.0 - smoothstep(0.0, w.x + 0.012, dd.x), 1.0 - smoothstep(0.0, w.y + 0.012, dd.y));
+	float cross = (1.0 - smoothstep(0.0, 0.09, dd.x)) * (1.0 - smoothstep(0.0, 0.09, dd.y));
+	float edge = step(abs(wp.x), 4.0) * step(abs(wp.z), 4.0);
+	ALBEDO = col.rgb * (line * 0.55 + cross * 0.5) * energy * edge;
+}
+"""
+
+func _build_grid_lines() -> void:
+	var mi := MeshInstance3D.new()
+	var pm := PlaneMesh.new()
+	pm.size = Vector2(8.0, 8.0)
+	mi.mesh = pm
+	mi.position.y = 0.004
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	var sh := Shader.new()
+	sh.code = GRID_SHADER
+	var m := ShaderMaterial.new()
+	m.shader = sh
+	mi.material_override = m
+	mi.name = "GridLines"
+	add_child(mi)
+
+const RIM_SHADER := """
+shader_type spatial;
+render_mode unshaded, blend_add, depth_draw_never, shadows_disabled;
+uniform vec4 col : source_color;
+uniform float strength = 0.9;
+void fragment() {
+	float f = pow(1.0 - clamp(dot(NORMAL, VIEW), 0.0, 1.0), 3.0);
+	ALBEDO = col.rgb * f * strength;
+}
+"""
+
+const BLOB_SHADER := """
+shader_type spatial;
+render_mode unshaded, depth_draw_never, cull_disabled, shadows_disabled;
+void fragment() {
+	float r = length(UV - 0.5) * 2.0;
+	ALBEDO = vec3(0.0);
+	ALPHA = (1.0 - smoothstep(0.25, 1.0, r)) * 0.6;
+}
+"""
+
+## Team-coloured rim light and a soft contact shadow under every piece.
+func _dress_piece(p: Node3D) -> void:
+	if not _rim_mats.has(p.color):
+		var sh := Shader.new()
+		sh.code = RIM_SHADER
+		var m := ShaderMaterial.new()
+		m.shader = sh
+		m.set_shader_parameter("col", Piece.TEAM[p.color].glow)
+		m.set_shader_parameter("strength", 0.45 if p.color == "w" else 0.9)
+		_rim_mats[p.color] = m
+		var bs := Shader.new()
+		bs.code = BLOB_SHADER
+		var bm := ShaderMaterial.new()
+		bm.shader = bs
+		_rim_mats["blob"] = bm
+	for mi in p.find_children("*", "MeshInstance3D", true, false):
+		(mi as MeshInstance3D).material_overlay = _rim_mats[p.color]
+	var blob := MeshInstance3D.new()
+	var q := PlaneMesh.new()
+	q.size = Vector2(1.05, 1.05)
+	blob.mesh = q
+	blob.name = "ContactShadow"
+	blob.position.y = 0.006
+	blob.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	blob.material_override = _rim_mats["blob"]
+	p.add_child(blob)
+
+func _dof(dist_: float) -> void:
+	if cam == null:
+		return
+	if cam_attr == null:
+		cam_attr = CameraAttributesPractical.new()
+		cam.attributes = cam_attr
+		RenderingServer.camera_attributes_set_dof_blur_quality(RenderingServer.DOF_BLUR_QUALITY_VERY_LOW, false)
+		RenderingServer.camera_attributes_set_dof_blur_bokeh_shape(RenderingServer.DOF_BOKEH_BOX)
+	# depth of field only on HOCH: on MITTEL it broke the 30 fps floor in battles (M1, Retina)
+	var on := dist_ > 0.0 and bool(settings.film) and gfx_level == "hoch"
+	cam_attr.dof_blur_far_enabled = on
+	if on:
+		cam_attr.dof_blur_far_distance = dist_ + 2.2
+		cam_attr.dof_blur_far_transition = 5.0
+		cam_attr.dof_blur_amount = 0.07
+
+var _scorch_tex: ImageTexture
+var _scorch_emit: ImageTexture
+
+func _scorch_textures() -> void:
+	var n := 128
+	var img := Image.create(n, n, false, Image.FORMAT_RGBA8)
+	var em := Image.create(n, n, false, Image.FORMAT_RGBA8)
+	var noise := FastNoiseLite.new()
+	noise.frequency = 0.06
+	for y in n:
+		for x in n:
+			var d := Vector2(x - n * 0.5, y - n * 0.5).length() / (n * 0.5)
+			var nz := noise.get_noise_2d(x, y) * 0.5 + 0.5
+			var a := clampf((1.0 - d) * 1.6 - nz * 0.55, 0.0, 1.0)
+			img.set_pixel(x, y, Color(0.02, 0.018, 0.016, a * 0.85))
+			var e := clampf((1.0 - d * 1.6) * 2.0 - nz, 0.0, 1.0)
+			em.set_pixel(x, y, Color(e, e * 0.45, e * 0.12, 1.0))
+	_scorch_tex = ImageTexture.create_from_image(img)
+	_scorch_emit = ImageTexture.create_from_image(em)
+
+## A burn mark where a piece was destroyed; it glows for a moment and fades after a few moves.
+func _scorch(at: Vector3, c: Color) -> void:
+	if _scorch_tex == null:
+		_scorch_textures()
+	var dc := Decal.new()
+	dc.size = Vector3(1.25, 0.4, 1.25)
+	dc.position = Vector3(at.x, 0.0, at.z)
+	dc.rotation.y = randf() * TAU
+	dc.texture_albedo = _scorch_tex
+	dc.texture_emission = _scorch_emit
+	dc.emission_energy = 3.0
+	dc.modulate = Color(1, 1, 1).lerp(c, 0.25)
+	dc.cull_mask = 1
+	add_child(dc)
+	create_tween().tween_property(dc, "emission_energy", 0.0, 3.5)
+	scorches.append([dc, logic.history.size()])
+
+func _age_scorches() -> void:
+	var keep := []
+	for sc in scorches:
+		var dc: Decal = sc[0]
+		if not is_instance_valid(dc):
+			continue
+		if logic.history.size() - int(sc[1]) >= 8:
+			var tw := create_tween()
+			tw.tween_property(dc, "albedo_mix", 0.0, 1.2)
+			tw.tween_callback(dc.queue_free)
+		else:
+			keep.append(sc)
+	scorches = keep

@@ -14,11 +14,21 @@ Oder du spielst **online** gegen einen Freund, ohne Server, ohne VPN, nur mit ei
 - **Profil** mit geschätzter Elo, Statistik und 18 Erfolgen
 - **Speichern und Fortsetzen**, **PGN-Export**
 - **Online-Lobby** (offene Spiele ohne Code) und **Emotes** im Online-Duell
-- **HELIOS spricht** mit Computerstimme
 - **Neue Animationen:** Der König bricht beim Matt zusammen, der Bauer verwandelt sich,
   König und Turm rochieren gemeinsam
 - **Stil VEKTOR 1983:** leuchtendes Drahtgitter wie auf einem alten Radarschirm
 - **Update mit einem Klick** direkt aus dem Hauptmenü
+
+## Neu in Version 2.1
+
+- **Grafik-Politur:** Farbstimmung, Glas-Brett mit Leuchtfugen, Randlicht in der Teamfarbe und
+  Kontaktschatten für alle Figuren
+- **Kino-Kamera in den Kampfszenen:** Kamerafahrt, Zeitlupe beim Treffer, Brandspuren auf dem
+  Brett, die nach einigen Zügen verblassen; auf HOCH zusätzlich Tiefenunschärfe
+- **Ruhe beim Nachdenken:** Korn und Scanlines laufen nur während der Kämpfe; alles abschaltbar
+  unter EINSTELLUNGEN → FILMLOOK
+- **Die Computerstimme von HELIOS ist entfallen.** HELIOS kommentiert weiter als Text.
+- Weiterhin mindestens 30 Bilder/s im Retina-Vollbild auf einem MacBook Pro M1 (MITTEL)
 
 ## Download
 
@@ -56,12 +66,12 @@ registriert ist:
 | [Stil VEKTOR 1983](#stil-vektor-1983) | Drahtgitter-Look |
 | [Schachschule](#schachschule) | 21 Lektionen mit Abhaken |
 | [Online-Duell](#online-duell) | Lobby, Code, Emotes, Revanche |
-| [Einstellungen](#einstellungen) | Grafik, Stil, Stimme, Uhr, Server |
+| [Einstellungen](#einstellungen) | Grafik, Stil, Filmlook, Uhr, Server |
 | [Updates](#updates) | Update mit einem Klick |
 
 Außerdem: **automatisches Speichern** (FORTSETZEN im Menü, auch nach einem Neustart),
 **PGN-Export** in die Zwischenablage und nach `Dokumente/DEFCON Gambit/` (lesbar in Lichess,
-ChessBase usw.) und **HELIOS mit Computerstimme** (abschaltbar).
+ChessBase usw.).
 
 ## Hauptmenü
 
@@ -84,6 +94,8 @@ Bewertungsbalken, HELIOS-Kommentare, Zugliste und geschlagenes Material.
 
 Jede geschlagene Figur wird als kleine Kampfszene inszeniert, mit eigenen Animationen, Effekten
 und Sounds für alle sechs Figurenarten. Mit der Leertaste lässt sich eine Szene beschleunigen.
+Die Kamera fährt dabei langsam auf das Geschehen zu, beim Treffer gibt es einen Moment Zeitlupe,
+und auf dem Feld bleibt eine glühende Brandspur zurück, die nach einigen Zügen verblasst.
 
 | König | Dame wirft ihre Lichtkugeln |
 |---|---|
@@ -282,7 +294,8 @@ Spieleinstellungen auf dem eigenen Rechner gespeichert.
   verliert; kann der Gegner gar nicht mehr mattsetzen, ist es Remis.
 - **Online-Server:** öffentliches Relais oder eigener MQTT-Server.
 - **Stil:** STANDARD oder VEKTOR 1983.
-- **HELIOS-Stimme:** an oder aus.
+- **Filmlook:** Farbstimmung und leichte Vignette; Korn, Scanlines und Zeitlupe nur in den
+  Kampfszenen, damit beim Nachdenken nichts ablenkt. Abschaltbar.
 - **Grafik:** AUTO, HOCH, MITTEL oder NIEDRIG. Gerendert wird immer in voller Auflösung, auch im
   Retina-Vollbild. Schafft der Rechner die Bildwiederholrate des Bildschirms nicht, läuft das
   Spiel gleichmäßig mit 30 Bildern/s. AUTO verzichtet zusätzlich auf Spiegelungen bzw.
@@ -351,7 +364,6 @@ Aufbau:
 - `scripts/meta.gd`: Speichern, PGN, Profil, Erfolge, Rätsel und Kampagne
 - `scripts/analysis.gd`: Partie-Analyse mit eigenem Stockfish-Prozess
 - `assets/puzzles.json`: Rätsel, erzeugt mit `tools/gen_puzzles.gd` und `tools/merge_puzzles.py`
-- `assets/voice/`: HELIOS-Sätze, erzeugt mit `tools/make_voice.sh`
 - `scripts/lessons.gd`: Inhalte der Schachschule
 - `scripts/piece.gd`, `fx.gd`, `sfx.gd`: Figuren, Effekte, Sounds
 - `assets/models/`: Figuren, Brett und War Room als glTF, in Blender modelliert
