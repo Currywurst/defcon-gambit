@@ -8,6 +8,8 @@ const Piece = preload("res://scripts/piece.gd")
 const Fx = preload("res://scripts/fx.gd")
 const Lessons = preload("res://scripts/lessons.gd")
 const Net = preload("res://scripts/net.gd")
+const Meta = preload("res://scripts/meta.gd")
+const Analysis = preload("res://scripts/analysis.gd")
 
 signal promo_chosen(t: String)
 
@@ -70,7 +72,7 @@ var perf_last_pipe := 0
 
 # settings (user://settings.cfg)
 const SETTINGS_FILE := "user://settings.cfg"
-var settings := {"rotate": true, "view2d": false, "relay": "public", "url": "", "user": "", "pass": "", "clock": "", "gfx": "auto", "auto_lvl": "hoch", "auto_cap": 0}
+var settings := {"rotate": true, "view2d": false, "relay": "public", "url": "", "user": "", "pass": "", "clock": "", "gfx": "auto", "auto_lvl": "hoch", "auto_cap": 0, "voice": true, "name": "", "style": "std"}
 var board2d: Control
 var arrow_sq := [-1, -1]
 var _font2d: Font
@@ -107,6 +109,25 @@ var online_status_lbl: Label
 const PROGRESS_FILE := "user://schachschule.cfg"
 var lessons_done := {}
 var shot_mode := false
+var profile := {}          ## player profile (statistics, achievements, puzzles, campaign)
+var campaign := {}         ## mission being played ({} = free game)
+var pending_resume := {}   ## saved game to restore in the next _start_game
+var game_result := ""      ## "1-0", "0-1", "1/2-1/2" once the game is over
+var _recorded_game := -1   ## game_id whose result went into the profile
+var toast_box: VBoxContainer
+var analyzer: Node          ## second Stockfish for the post-game analysis
+var ana_game := {}          ## game being analysed: start_fen, moves, san, player_color, mode, result
+var ana_res := {}           ## evals / best moves of the last analysis
+var review_card: PanelContainer
+const EMOTES := [["gut", "GUTER ZUG"], ["wow", "WOW!"], ["ups", "UPS …"], ["eile", "BEEIL DICH"], ["gg", "GG"]]
+var emote_bar: HBoxContainer
+var emote_seq := 0
+var opp_emote_seen := -1
+var lobby_box: VBoxContainer
+var room_node: Node3D
+var board_node: Node3D
+var _vec_mats := {}         ## cached materials of the VEKTOR 1983 style
+var review_text: RichTextLabel
 
 # ---- update check: asks GitHub for the newest release once per start
 const RELEASES_API := "https://api.github.com/repos/Currywurst/defcon-gambit/releases/latest"
@@ -114,6 +135,8 @@ const RELEASES_PAGE := "https://github.com/Currywurst/defcon-gambit/releases/lat
 var update_ver := ""             ## newer version found on GitHub ("" = none / not checked)
 var update_url := RELEASES_PAGE
 var update_slot: VBoxContainer   ## place for the notice in the main menu
+var update_assets := {}          ## asset file name -> download URL of the newest release
+var _upd_http: HTTPRequest
 var lesson := {}
 var lesson_step := 0
 var lesson_aud := "k"
@@ -175,8 +198,13 @@ func _ready() -> void:
 	net.opponent_joined.connect(_on_net_joined)
 	_load_settings()
 	net.opponent_state.connect(func(st):
+		var em = st.get("emote", null)
+		if typeof(em) == TYPE_DICTIONARY and int(em.get("n", -1)) > opp_emote_seen:
+			opp_emote_seen = int(em.n)
+			_show_emote(str(em.get("e", "")), false)
 		net_pending = st
 		_net_try_apply())
+	net.lobby_update.connect(_fill_lobby)
 	net.opponent_presence.connect(func(_on): _update_hud())
 	engine.info.connect(_on_info)
 	engine.analysis.connect(_on_analysis)
@@ -194,6 +222,7 @@ func _ready() -> void:
 	Sfx.ambient(false)  # no background noise or music
 	_show_menu()
 	_load_progress()
+	profile = Meta.load_profile()
 	var uargs := OS.get_cmdline_user_args()
 	if "--engine-check" in uargs:
 		await get_tree().create_timer(1.0).timeout
@@ -212,6 +241,17 @@ func _ready() -> void:
 	elif "--shot" in uargs:
 		shot_mode = true
 		_autoshot()
+	elif "--lobbyshot" in uargs:
+		shot_mode = true
+		_show_lobby()
+		await wait(9.0)
+		_shot("f12_lobby")
+		net.stop()
+		await wait(0.3)
+		get_tree().quit()
+	elif "--featuretest" in uargs:
+		shot_mode = true
+		_feature_test.call_deferred()
 	else:
 		_check_update()
 
@@ -277,6 +317,7 @@ func _build_world() -> void:
 	# the war room itself: modelled in Blender (assets/models/warroom.glb), deck at y = -1
 	var room: Node3D = load("res://assets/models/warroom.glb").instantiate()
 	add_child(room)
+	room_node = room
 	# the room is huge (≈270k triangles); letting it cast shadows doubled the triangles per frame
 	for rm_i in room.find_children("*", "MeshInstance3D", true, false):
 		(rm_i as GeometryInstance3D).cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
@@ -290,6 +331,7 @@ func _build_world() -> void:
 	# board, frame and command table: modelled in Blender (assets/models/board.glb)
 	var board: Node3D = load("res://assets/models/board.glb").instantiate()
 	add_child(board)
+	board_node = board
 	for mi in board.find_children("*", "MeshInstance3D", true, false):
 		(mi as MeshInstance3D).cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
 		var bm: Mesh = (mi as MeshInstance3D).mesh
@@ -613,6 +655,8 @@ func _spawn(sq: int, code: String) -> Node3D:
 	var p := Piece.new()
 	p.setup(code[1], code[0])
 	pieces_root.add_child(p)
+	if settings.style == "vector":
+		_vector_piece(p)
 	p.position = sq_pos(sq)
 	pieces[sq] = p
 	return p
@@ -854,10 +898,28 @@ func _start_game() -> void:
 	game_id += 1
 	engine.cancel()
 	engine.new_game()
-	engine.set_elo(elo)
+	engine.set_elo(_opp_elo())
 	for c in fx_root.get_children():
 		c.queue_free()
-	logic.reset()
+	var start_fen := ""
+	if not campaign.is_empty():
+		start_fen = str(campaign.get("fen", ""))
+		if campaign.has("puzzle_kind"):
+			start_fen = str(Meta.campaign_puzzle(campaign.puzzle_kind).get("fen", ""))
+	if not pending_resume.is_empty():
+		start_fen = str(pending_resume.get("start_fen", ""))
+	if start_fen != "":
+		logic.load_fen(start_fen)
+	else:
+		logic.reset()
+	if not pending_resume.is_empty():
+		for u in str(pending_resume.get("moves", "")).split(" ", false):
+			var rm = logic.find_uci(u)
+			if rm == null:
+				break
+			logic.play(rm)
+	game_result = ""
+	Meta.clear_game()
 	eval_hist.clear()
 	_clear_arrow()
 	lesson = {}
@@ -865,8 +927,13 @@ func _start_game() -> void:
 		lesson_card.visible = false
 	_spawn_all()
 	player_color = side_pref if side_pref != "r" else ["w", "b"].pick_random()
+	if not campaign.is_empty():
+		var cs := str(campaign.side)
+		player_color = start_fen.split(" ")[1] if cs == "" else (["w", "b"].pick_random() if cs == "r" else cs)
 	if mode == "2p":
 		player_color = "w"
+	if not pending_resume.is_empty():
+		player_color = str(pending_resume.get("player_color", player_color))
 	if mode == "online":
 		player_color = net.my_color
 		net_pending = {}
@@ -877,7 +944,10 @@ func _start_game() -> void:
 	elif net.active:
 		net.stop()
 	yaw = 0.0 if player_color == "w" else PI
-	_clock_setup(net.tc if mode == "online" else str(settings.clock))
+	_clock_setup(net.tc if mode == "online" else (str(campaign.tc) if not campaign.is_empty() else str(settings.clock)))
+	if not pending_resume.is_empty() and clock_on:
+		clock = {"w": float(pending_resume.get("clock_w", clock.w)), "b": float(pending_resume.get("clock_b", clock.b))}
+	pending_resume = {}
 	_clock3d_side(0.0 if player_color == "w" else PI)
 	busy = false
 	thinking = false
@@ -889,7 +959,7 @@ func _start_game() -> void:
 	game_active = true
 	menu_root.visible = false
 	modal_root.visible = false
-	_say(L_START.pick_random())
+	_say(str(campaign.brief) if not campaign.is_empty() else L_START.pick_random())
 	_refresh_marks()
 	_update_hud()
 	if mode == "ai" and logic.turn != player_color:
@@ -922,23 +992,39 @@ func _execute(m: Dictionary) -> void:
 		_impact(vic, att.global_position, Piece.TEAM[att.color].glow, 0.7)
 	if gid != game_id:
 		return
+	var castle_rook: Node3D = null
+	if m.has("castle"):
+		# castling: king and rook move at the same time and cross each other with a flash
+		var rf: int = {"K": 7, "Q": 0, "k": 63, "q": 56}[m.castle]
+		var rt: int = {"K": 5, "Q": 3, "k": 61, "q": 59}[m.castle]
+		castle_rook = pieces[rf]
+		pieces.erase(rf)
+		pieces[rt] = castle_rook
+		_castle_rook(castle_rook, sq_pos(rt), Piece.TEAM[mover[0]].glow, sq_pos((m.from + m.to) / 2))
 	await att.walk_to(sq_pos(m.to))
 	att.home_facing()
 	Sfx.play("move")
 	pieces[m.to] = att
-	if m.has("castle"):
-		var rf: int = {"K": 7, "Q": 0, "k": 63, "q": 56}[m.castle]
-		var rt: int = {"K": 5, "Q": 3, "k": 61, "q": 59}[m.castle]
-		var rook: Node3D = pieces[rf]
-		pieces.erase(rf)
-		await rook.walk_to(sq_pos(rt))
-		rook.home_facing()
-		pieces[rt] = rook
+	if castle_rook != null:
+		while castle_rook.has_meta("castling"):
+			await get_tree().process_frame
 	if did_cine:
 		await cine_back(0.6)
 	if gid != game_id:
 		return
 	var san: String = logic.play(m)
+	if mode != "online" or mover[0] == player_color:
+		if m.has("promo") and m.promo == "Q" and (mode == "2p" or mover[0] == player_color):
+			_unlock("promote")
+		if m.get("ep", false) and (mode == "2p" or mover[0] == player_color):
+			_unlock("en_passant")
+	if m.has("promo") and not settings.view2d and att.anim and att.anim.has_animation("Promote"):
+		att.idle = false
+		att.play("Promote", 0.1)   # GPT animation: crouch, leap, spin
+		Sfx.play("orb", 0.8)
+		await wait(1.35)
+		if gid != game_id:
+			return
 	if m.has("promo"):
 		att.queue_free()
 		var np := _spawn(m.to, mover[0] + m.promo)
@@ -957,6 +1043,18 @@ func _execute(m: Dictionary) -> void:
 	busy = false
 	_next_turn()
 
+func _castle_rook(rook: Node3D, to: Vector3, c: Color, cross: Vector3) -> void:
+	rook.set_meta("castling", true)
+	Sfx.play("servo")
+	var t := create_tween()
+	t.tween_interval(0.25)
+	t.tween_callback(func():
+		Fx.flash(fx_root, cross + Vector3.UP * 0.5, c, 4.0, 2.0, 0.4)
+		Fx.sparks(fx_root, cross + Vector3.UP * 0.4, c, 30, 1.5))
+	await rook.walk_to(to, 3.2)
+	rook.home_facing()
+	rook.remove_meta("castling")
+
 func _comment(by: String, captured: bool) -> void:
 	if not lesson.is_empty():
 		return
@@ -974,6 +1072,13 @@ func _comment(by: String, captured: bool) -> void:
 func _next_turn() -> void:
 	_refresh_marks()
 	_update_hud()
+	if lesson.is_empty() and mode != "online" and game_active and logic.status() == "":
+		Meta.save_game({"mode": mode, "player_color": player_color, "elo": elo, "start_fen": logic.start_fen,
+			"moves": " ".join(PackedStringArray(logic.uci_moves)), "clock_w": clock.w, "clock_b": clock.b,
+			"tc": str(campaign.tc) if not campaign.is_empty() else str(settings.clock), "campaign": str(campaign.get("id", "")),
+			"plies": logic.uci_moves.size()})
+	if _campaign_tick():
+		return
 	if mode == "online":
 		_net_send()
 	var st: String = logic.status()
@@ -1006,7 +1111,10 @@ func _next_turn() -> void:
 		_request_suggest()
 
 func _movetime() -> int:
-	return int(450 + (elo - 1320) / 1870.0 * 1700.0)
+	return int(450 + (mini(_opp_elo(), 3190) - 1320) / 1870.0 * 1700.0)
+
+func _opp_elo() -> int:
+	return int(campaign.elo) if not campaign.is_empty() else elo
 
 func _engine_move() -> void:
 	thinking = true
@@ -1134,6 +1242,7 @@ func _game_end(st: String) -> void:
 	if st == "mate":
 		var loser: String = logic.turn
 		var winner := Logic.other(loser)
+		game_result = "1-0" if winner == "w" else "0-1"
 		await _king_falls(loser)
 		for pc in pieces.values():
 			if is_instance_valid(pc) and pc.color == winner:
@@ -1158,6 +1267,7 @@ func _game_end(st: String) -> void:
 			col = UI.RED
 			Sfx.play("lose")
 	else:
+		game_result = "1/2-1/2"
 		title = "REMIS"
 		var why := {"stalemate": "Patt", "fifty": "50-Züge-Regel", "repetition": "dreifache Stellungswiederholung", "material": "ungenügendes Material"}
 		text = "%s.\n\n[color=#ffd27a]HELIOS:[/color] Niemand verliert. Eine seltene, vernünftige Lösung." % why.get(st, "Remis")
@@ -1174,13 +1284,22 @@ func _king_falls(color: String) -> void:
 	var kp: Vector3 = king.global_position
 	await cine_to(kp + Vector3(2.2, 1.6, 2.2 if color == "w" else -2.2), kp + Vector3.UP * 0.5, 0.9)
 	var c: Color = Piece.TEAM[Logic.other(color)].glow
+	king.idle = false
 	for i in 3:
 		Fx.beam(fx_root, kp + Vector3(randf_range(-0.4, 0.4), 8, randf_range(-0.4, 0.4)), kp + Vector3.UP * 0.6, c, 0.35)
 		Sfx.play("beam")
+		if i == 1:
+			king.play("Checkmated", 0.1)   # GPT animation: staggers, kneels, drops the sword, collapses
 		await wait(0.25)
-	pieces.erase(ks)
-	_impact(king, kp + Vector3.UP * 3.0, c, 2.0)
-	await wait(1.8)
+	Sfx.play("boom", 0.8)
+	Fx.flash(fx_root, kp + Vector3.UP * 0.6, c, 6.0, 3.0)
+	Fx.sparks(fx_root, kp + Vector3.UP * 0.6, c, 60, 2.5)
+	Fx.shockwave(fx_root, kp, c, 1.6)
+	shake_amt = maxf(shake_amt, 0.08)
+	await wait(0.95)          # the sword hits the base
+	Sfx.play("thud", 0.8)
+	Fx.sparks(fx_root, kp + Vector3.UP * 0.1, c, 25, 1.2)
+	await wait(1.4)           # he sinks down and stays there
 	await cine_back(0.9)
 
 # ================================================================= battles
@@ -1298,6 +1417,8 @@ func _battle(att: Node3D, vic: Node3D) -> void:
 # ================================================================= HUD
 
 func _say(text: String) -> void:
+	if not shot_mode:
+		Sfx.speak(text)
 	if helios_lbl == null:
 		return
 	helios_lbl.text = "[color=#ffd27a]›› [/color]" + text
@@ -1326,11 +1447,27 @@ func _elo_name(e: int) -> String:
 func _update_hud() -> void:
 	if status_lbl == null:
 		return
+	if emote_bar == null:
+		emote_bar = HBoxContainer.new()
+		emote_bar.add_theme_constant_override("separation", 6)
+		emote_bar.anchor_left = 0.0
+		emote_bar.anchor_top = 1.0
+		emote_bar.anchor_bottom = 1.0
+		emote_bar.offset_left = 24
+		emote_bar.offset_top = -150
+		emote_bar.offset_bottom = -114
+		hud.add_child(emote_bar)
+		for e in EMOTES:
+			var b := UI.button(e[1], func(): _send_emote(e[0]))
+			b.custom_minimum_size = Vector2(0, 34)
+			b.add_theme_font_size_override("font_size", 14)
+			emote_bar.add_child(b)
+	emote_bar.visible = mode == "online" and net.opponent_online() and not menu_root.visible
 	# status line
 	var st := ""
 	var sc := UI.TEXT
 	if not game_active:
-		st = "LEKTION GESCHAFFT" if not lesson.is_empty() else ("SIMULATION BEENDET" if not logic.history.is_empty() else "")
+		st = ("RÄTSEL GELÖST" if lesson.get("cat", "") == "puzzle" else "LEKTION GESCHAFFT") if not lesson.is_empty() else ("SIMULATION BEENDET" if not logic.history.is_empty() else "")
 	elif not lesson.is_empty():
 		st = "DEIN ZUG" if logic.turn == player_color else "LEHRER ZIEHT …"
 		sc = UI.TEAL if logic.turn == player_color else UI.GOLD
@@ -1639,6 +1776,11 @@ func _toggle_view() -> void:
 	pitch = deg_to_rad(86.0) if pitch < deg_to_rad(80.0) else deg_to_rad(52.0)
 
 func _modal(title: String, body: String, col: Color, buttons: Array) -> void:
+	var hi := body.find("HELIOS:[/color] ")
+	if hi >= 0 and not shot_mode:
+		var said := body.substr(hi + 16)
+		said = said.get_slice("\n", 0)
+		Sfx.speak(said)
 	for c in modal_box.get_children():
 		modal_box.remove_child(c)
 		c.queue_free()
@@ -1733,33 +1875,47 @@ func _show_menu() -> void:
 	var gap2 := Control.new()
 	gap2.custom_minimum_size.y = 10
 	menu_box.add_child(gap2)
+	menu_box.custom_minimum_size.x = 860
 	var row := HBoxContainer.new()
 	row.add_theme_constant_override("separation", 10)
-	var start := UI.button("NEUE PARTIE", _start_game, true)
+	var start := UI.button("NEUE PARTIE", func():
+		campaign = {}
+		_start_game(), true)
 	start.custom_minimum_size = Vector2(0, 54)
 	start.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	start.add_theme_font_size_override("font_size", 18)
 	row.add_child(start)
+	var saved := Meta.load_game()
 	if game_active:
 		var cont := UI.button("WEITERSPIELEN", func():
 			menu_root.visible = false
-			engine.set_elo(elo))
+			engine.set_elo(_opp_elo()))
 		cont.custom_minimum_size = Vector2(0, 54)
 		cont.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		row.add_child(cont)
-	var school := UI.button("SCHACHSCHULE", _show_school)
-	school.custom_minimum_size = Vector2(190, 54)
-	row.add_child(school)
-	var online := UI.button("ONLINE", _show_online)
-	online.custom_minimum_size = Vector2(130, 54)
-	row.add_child(online)
-	var sett := UI.button("EINSTELLUNGEN", _show_settings)
-	sett.custom_minimum_size = Vector2(180, 54)
-	row.add_child(sett)
-	var quit := UI.button("BEENDEN", func(): get_tree().quit())
-	quit.custom_minimum_size = Vector2(150, 54)
-	row.add_child(quit)
+	elif not saved.is_empty():
+		var cont := UI.button("FORTSETZEN · ZUG %d" % (int(saved.get("plies", 0)) / 2 + 1), _resume_game)
+		cont.custom_minimum_size = Vector2(0, 54)
+		cont.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		row.add_child(cont)
+	for spec in [["KAMPAGNE", _show_campaign], ["RÄTSEL DES TAGES", _show_puzzles]]:
+		var bt := UI.button(spec[0], spec[1])
+		bt.custom_minimum_size = Vector2(0, 54)
+		bt.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		row.add_child(bt)
 	menu_box.add_child(row)
+	var row2 := HBoxContainer.new()
+	row2.add_theme_constant_override("separation", 10)
+	var specs := [["SCHACHSCHULE", _show_school], ["ONLINE", _show_online], ["PROFIL", _show_profile], ["EINSTELLUNGEN", _show_settings]]
+	if game_active and not logic.san_moves.is_empty():
+		specs.append(["PGN", _save_pgn])
+	specs.append(["BEENDEN", func(): get_tree().quit()])
+	for spec in specs:
+		var bt := UI.button(spec[0], spec[1])
+		bt.custom_minimum_size = Vector2(0, 48)
+		bt.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		row2.add_child(bt)
+	menu_box.add_child(row2)
 	menu_box.add_child(UI.label("ESC Menü · V 2D/3D · F11 Vollbild · M Effekte an/aus", 15, UI.MUTED, "mono"))
 	menu_root.visible = true
 	_update_hud()
@@ -1771,6 +1927,8 @@ func _load_settings() -> void:
 	if cf.load(SETTINGS_FILE) == OK:
 		for k in settings:
 			settings[k] = cf.get_value("settings", k, settings[k])
+	if OS.get_environment("STYLE") != "":   # test hook for screenshots
+		settings.style = OS.get_environment("STYLE")
 	_apply_settings()
 
 func _save_settings() -> void:
@@ -1781,6 +1939,8 @@ func _save_settings() -> void:
 	_apply_settings()
 
 func _apply_settings() -> void:
+	Sfx.voice_on = bool(settings.voice)
+	_apply_style()
 	if settings.gfx == "auto":
 		gfx_level = str(settings.auto_lvl)
 		if fps_cap != int(settings.auto_cap):
@@ -1894,6 +2054,14 @@ func _show_settings() -> void:
 		_set_fps_cap(0)
 		_gfx_slow = 0
 		_save_settings()))
+	menu_box.add_child(_opt_row("STIL", [["STANDARD", "std"], ["VEKTOR 1983", "vector"]], str(settings.style), func(x):
+		settings.style = x
+		_save_settings()))
+	menu_box.add_child(_opt_row("HELIOS-STIMME", [["AN", "on"], ["AUS", "off"]], "on" if settings.voice else "off", func(x):
+		settings.voice = x == "on"
+		_save_settings()
+		if settings.voice:
+			Sfx.speak("Ich beobachte.")))
 	menu_box.add_child(_opt_row("BRETT DREHEN", [["AN", "on"], ["AUS", "off"]], "on" if settings.rotate else "off", func(x):
 		settings.rotate = x == "on"
 		_save_settings()))
@@ -2122,8 +2290,30 @@ func _show_online() -> void:
 	(menu_box.get_child(menu_box.get_child_count() - 1) as Label).autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	var srv := UI.label("Server: " + ("eigener MQTT-Server · " + str(settings.url) if settings.relay == "custom" and settings.url != "" else "öffentliches Relais (kostenlos)") + "   ·   ändern unter EINSTELLUNGEN", 15, UI.MUTED, "mono")
 	menu_box.add_child(srv)
+	if str(settings.name) == "":
+		settings.name = "OPERATOR-" + Net._rand_str(4)
+		_save_settings()
+	var nrow := HBoxContainer.new()
+	nrow.add_theme_constant_override("separation", 8)
+	var nl := UI.label("DEIN NAME", 16, UI.MUTED, "mono")
+	nl.custom_minimum_size.x = 140
+	nrow.add_child(nl)
+	var ne := LineEdit.new()
+	ne.text = str(settings.name)
+	ne.max_length = 20
+	ne.custom_minimum_size = Vector2(0, 42)
+	ne.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	ne.text_changed.connect(func(t):
+		settings.name = t.strip_edges()
+		_save_settings())
+	nrow.add_child(ne)
+	var lob := UI.button("ÖFFENTLICHE SPIELE (LOBBY)", _show_lobby, true)
+	lob.custom_minimum_size = Vector2(300, 42)
+	nrow.add_child(lob)
+	menu_box.add_child(nrow)
 	menu_box.add_child(UI.header("SPIEL ERSTELLEN", UI.GOLD))
 	var pick := ["w"]
+	var public := [true]
 	var crow := HBoxContainer.new()
 	crow.add_theme_constant_override("separation", 8)
 	var cl := UI.label("ICH SPIELE", 16, UI.MUTED, "mono")
@@ -2143,9 +2333,15 @@ func _show_online() -> void:
 	var spacer := Control.new()
 	spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	crow.add_child(spacer)
-	var create := UI.button("CODE ERZEUGEN", func():
+	var pub := CheckBox.new()
+	pub.text = "IN LOBBY ZEIGEN"
+	pub.button_pressed = true
+	pub.add_theme_font_size_override("font_size", 15)
+	pub.toggled.connect(func(on): public[0] = on)
+	crow.add_child(pub)
+	var create := UI.button("SPIEL ERÖFFNEN", func():
 		var c: String = pick[0] if pick[0] != "r" else ["w", "b"].pick_random()
-		net.host(c, 0, str(settings.clock))
+		net.host(c, 0, str(settings.clock), public[0], str(settings.name))
 		_show_online_wait(), true)
 	create.custom_minimum_size = Vector2(220, 44)
 	crow.add_child(create)
@@ -2292,9 +2488,44 @@ func _online_over(title: String, text: String, col: Color, sfx: String) -> void:
 
 ## End-of-game window; online it offers a rematch.
 func _end_modal(title: String, text: String, col: Color) -> void:
+	Meta.clear_game()
+	if game_result == "":
+		if "WEISS GEWINNT" in title:
+			game_result = "1-0"
+		elif "SCHWARZ GEWINNT" in title:
+			game_result = "0-1"
+		elif col == UI.GREEN or col == UI.RED:
+			var me_w := player_color == "w"
+			game_result = "1-0" if (col == UI.GREEN) == me_w else "0-1"
+		else:
+			game_result = "1/2-1/2"
+	if _recorded_game != game_id:
+		_recorded_game = game_id
+		var extra := _record_result()
+		if extra != "":
+			text += "\n\n" + extra
+		if not campaign.is_empty():
+			var ok := _campaign_success()
+			title = "MISSION ERFÜLLT" if ok else "MISSION GESCHEITERT"
+			col = UI.GREEN if ok else UI.RED
+			text = "[b]%s[/b]\n\n[color=#ffd27a]HELIOS:[/color] %s" % [str(campaign.title).to_upper(), campaign.win if ok else campaign.lose]
+			if ok:
+				_campaign_complete()
 	end_info = {"title": title, "text": text, "col": col}
+	var tools := [["ANALYSE", _show_analysis], ["PGN SPEICHERN", func():
+		_save_pgn()
+		_end_modal(end_info.title, end_info.text, end_info.col)]]
+	if not campaign.is_empty():
+		var idx := _campaign_index(str(campaign.id))
+		var btns := []
+		if _campaign_success() and idx + 1 < Meta.CAMPAIGN.size():
+			btns.append(["NÄCHSTE MISSION", func(): _campaign_brief(idx + 1)])
+		else:
+			btns.append(["MISSION WIEDERHOLEN", func(): _campaign_brief(idx)])
+		_modal(title, text, col, btns + tools + [["KAMPAGNE", _show_campaign]])
+		return
 	if mode != "online":
-		_modal(title, text, col, [["NEUE PARTIE", _start_game], ["MENÜ", _show_menu]])
+		_modal(title, text, col, [["NEUE PARTIE", _start_game]] + tools + [["MENÜ", _show_menu]])
 		return
 	var t := text
 	if my_rematch:
@@ -2307,6 +2538,9 @@ func _end_modal(title: String, text: String, col: Color) -> void:
 	buttons.append(["ONLINE-MENÜ", func():
 		_online_leave()
 		_show_online()])
+	buttons.append(["ANALYSE", func():
+		_online_leave()
+		_show_analysis()])
 	buttons.append(["HAUPTMENÜ", _online_leave])
 	_modal(title, t, col, buttons)
 
@@ -2392,6 +2626,7 @@ func _time_over(loser: String) -> void:
 	var text := ""
 	var col := UI.TEAL
 	var sfx := "helios"
+	game_result = "1/2-1/2" if not can_mate else ("1-0" if winner == "w" else "0-1")
 	if not can_mate:
 		title = "REMIS"
 		text = "Die Zeit von %s ist abgelaufen – aber der Gegner kann nicht mehr mattsetzen." % who
@@ -2600,7 +2835,11 @@ func _build_lesson_card() -> void:
 	var row := HBoxContainer.new()
 	row.add_theme_constant_override("separation", 8)
 	row.alignment = BoxContainer.ALIGNMENT_END
-	for b in [["ZEIGEN", _lesson_show], ["NEU STARTEN", func(): _start_lesson(lesson)], ["SCHACHSCHULE", _show_school]]:
+	for b in [["ZEIGEN", _lesson_show], ["NEU STARTEN", func(): _start_lesson(lesson)], ["ZURÜCK", func():
+			if lesson.get("cat", "") == "puzzle":
+				_show_puzzles()
+			else:
+				_show_school()]]:
 		var bt := UI.button(b[0], b[1])
 		bt.custom_minimum_size = Vector2(140, 36)
 		row.add_child(bt)
@@ -2614,6 +2853,8 @@ func _load_progress() -> void:
 
 func _mark_done(id: String) -> void:
 	lessons_done[id] = true
+	if lessons_done.size() >= Lessons.LESSONS.size():
+		_unlock("school_all")
 	var cf := ConfigFile.new()
 	for k in lessons_done:
 		cf.set_value("done", k, true)
@@ -2726,7 +2967,7 @@ func _start_lesson(l: Dictionary) -> void:
 	lesson_prefix = "[color=#cfd8e3]%s[/color]\n\n" % _lt(l.intro)
 	lesson_card.visible = true
 	lesson_card.modulate.a = 1.0
-	_say("Unterricht. Ich bin geduldig – meistens.")
+	_say("Ein Rätsel. Ich kenne die Lösung. Sie noch nicht." if l.get("cat", "") == "puzzle" else "Unterricht. Ich bin geduldig – meistens.")
 	_refresh_marks()
 	_update_hud()
 	_lesson_advance()
@@ -2747,6 +2988,8 @@ func _first_mover() -> String:
 	return lesson.fen.split(" ")[1] if lesson.has("fen") else "w"
 
 func _cat_name(id: String) -> String:
+	if id == "puzzle":
+		return "RÄTSEL"
 	for c in Lessons.CATEGORIES:
 		if c[0] == id:
 			return c[1]
@@ -2787,6 +3030,22 @@ func _lesson_check(m: Dictionary) -> bool:
 	var want: String = lesson.steps[lesson_step][0]
 	if logic.uci(m) == want:
 		return true
+	if lesson.get("cat", "") == "puzzle" and lesson_step == lesson.steps.size() - 1:
+		# any mate on the last move solves a mate puzzle
+		logic.play(m)
+		var mate: bool = logic.status() == "mate"
+		logic.undo()
+		if mate:
+			return true
+	if lesson.get("cat", "") == "puzzle":
+		lesson_fails += 1
+		Sfx.play("check")
+		var tip2 := "Nicht der beste Zug. Schau noch einmal genau hin – welche Figur kann zuschlagen?"
+		if lesson_fails >= 3:
+			tip2 += " Ich markiere die Felder."
+			_lesson_show()
+		_lesson_set("[color=#ff6b5b]✗ %s[/color]\n\n[color=#ffd27a][b]AUFGABE:[/b][/color] %s" % [tip2, _lt(lesson.steps[lesson_step])])
+		return false
 	lesson_fails += 1
 	Sfx.play("check")
 	var tip := "Das ist ein erlaubter Zug, aber nicht der Zug dieser Lektion. Lies die Aufgabe noch einmal." if lesson_aud == "k" \
@@ -2809,6 +3068,9 @@ func _lesson_show() -> void:
 
 func _lesson_done() -> void:
 	var l := lesson
+	if l.get("cat", "") == "puzzle":
+		_puzzle_done(l)
+		return
 	if shot_mode:
 		lessons_done[l.id] = true  # test run: don't touch the saved progress
 	else:
@@ -2829,7 +3091,7 @@ func _lesson_continue() -> void:
 	lesson = {}
 	lesson_card.visible = false
 	mode = "ai"
-	engine.set_elo(elo)
+	engine.set_elo(_opp_elo())
 	game_active = true
 	_say("Die Lektion ist vorbei. Jetzt spiele ich ernsthaft.")
 	_update_hud()
@@ -3441,6 +3703,11 @@ func _check_update() -> void:
 		if tag != "" and _version_newer(tag, _app_version()):
 			update_ver = tag.trim_prefix("v")
 			update_url = str(data.get("html_url", RELEASES_PAGE))
+			for a in data.get("assets", []):
+				if a is Dictionary:
+					update_assets[str(a.get("name", ""))] = str(a.get("browser_download_url", ""))
+			if OS.get_environment("UPDATE_AUTO") != "" and _can_self_update():
+				_self_update.call_deferred()
 			_fill_update_slot()
 			if OS.get_environment("UPDATE_SHOT") != "":
 				await get_tree().create_timer(0.6).timeout
@@ -3463,9 +3730,1133 @@ func _fill_update_slot() -> void:
 	v.add_child(UI.label("UPDATE VERFÜGBAR · VERSION %s" % update_ver, 19, UI.glow(UI.GREEN, 1.3), "mono"))
 	v.add_child(UI.label("Du spielst Version %s. Die neue Version liegt auf GitHub bereit." % _app_version(), 15, UI.MUTED))
 	h.add_child(v)
-	var b := UI.button("HERUNTERLADEN", func(): OS.shell_open(update_url), true)
-	b.custom_minimum_size = Vector2(200, 48)
-	b.size_flags_vertical = Control.SIZE_SHRINK_CENTER
-	h.add_child(b)
+	if _can_self_update():
+		var b := UI.button("JETZT AKTUALISIEREN", _self_update, true)
+		b.custom_minimum_size = Vector2(240, 48)
+		b.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+		h.add_child(b)
+	var b2 := UI.button("RELEASE-SEITE" if _can_self_update() else "HERUNTERLADEN", func(): OS.shell_open(update_url), not _can_self_update())
+	b2.custom_minimum_size = Vector2(190, 48)
+	b2.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	h.add_child(b2)
 	panel.add_child(h)
 	update_slot.add_child(panel)
+
+
+# ================================================================= saved game, PGN, toasts
+
+func _resume_game() -> void:
+	var d := Meta.load_game()
+	if d.is_empty():
+		return
+	mode = str(d.get("mode", "ai"))
+	elo = int(d.get("elo", elo))
+	campaign = {}
+	var cid := str(d.get("campaign", ""))
+	if cid != "":
+		campaign = Meta.CAMPAIGN[_campaign_index(cid)]
+	pending_resume = d
+	_start_game()
+	_say("Die Partie ist wiederhergestellt. Ich habe nichts vergessen.")
+
+func _pgn_text() -> String:
+	var white := "Spieler"
+	var black := "HELIOS (Elo %d)" % _opp_elo() if _opp_elo() < 3190 else "HELIOS (volle Stärke)"
+	if mode == "2p":
+		white = "Weiß"
+		black = "Schwarz"
+	elif mode == "online":
+		white = "Ich"
+		black = "Online-Gegner"
+	if mode != "2p" and player_color == "b":
+		var t := white
+		white = black
+		black = t
+	var res := game_result if game_result != "" else "*"
+	var ev := "DEFCON GAMBIT · Kampagne: %s" % campaign.title if not campaign.is_empty() else "DEFCON GAMBIT"
+	return Meta.pgn(logic.san_moves, white, black, res, logic.start_fen, ev)
+
+func _save_pgn() -> void:
+	if logic.san_moves.is_empty():
+		_toast("Noch keine Züge – nichts zu speichern.", UI.MUTED)
+		return
+	var text := _pgn_text()
+	DisplayServer.clipboard_set(text)
+	var path := Meta.write_pgn(text)
+	if path == "":
+		_toast("PGN in die Zwischenablage kopiert (Datei konnte nicht geschrieben werden).", UI.AMBER)
+		return
+	_toast("PGN gespeichert: Dokumente/DEFCON Gambit/%s – auch in der Zwischenablage." % path.get_file(), UI.GREEN)
+	if not shot_mode:
+		OS.shell_show_in_file_manager(path)
+
+func _toast(text: String, col: Color = UI.TEAL) -> void:
+	if toast_box == null:
+		toast_box = VBoxContainer.new()
+		toast_box.set_anchors_preset(Control.PRESET_CENTER_TOP)
+		toast_box.position = Vector2(-330, 14)
+		toast_box.custom_minimum_size = Vector2(660, 0)
+		toast_box.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		toast_box.add_theme_constant_override("separation", 6)
+		hud.add_child(toast_box)
+	hud.move_child(toast_box, -1)
+	var pc := PanelContainer.new()
+	pc.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	pc.add_theme_stylebox_override("panel", UI.sb(Color(0.03, 0.06, 0.1, 0.94), col, 2, 4, 12.0))
+	var l := UI.label(text, 18, UI.TEXT)
+	l.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	l.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	pc.add_child(l)
+	toast_box.add_child(pc)
+	pc.modulate.a = 0.0
+	var tw := pc.create_tween()
+	tw.tween_property(pc, "modulate:a", 1.0, 0.25)
+	tw.tween_interval(4.5)
+	tw.tween_property(pc, "modulate:a", 0.0, 0.6)
+	tw.tween_callback(pc.queue_free)
+
+# ================================================================= profile & achievements
+
+func _unlock(id: String) -> void:
+	if shot_mode or profile.is_empty() or profile.ach.has(id):
+		return
+	for a in Meta.ACHIEVEMENTS:
+		if a[0] == id:
+			profile.ach[id] = Meta.today()
+			Meta.save_profile(profile)
+			Sfx.play("spawn", 1.4)
+			_toast("ERFOLG FREIGESCHALTET · %s\n%s" % [a[1], a[2]], UI.GOLD)
+			return
+
+## Books the finished game into the profile; returns an extra line for the end window.
+func _record_result() -> String:
+	if shot_mode or profile.is_empty() or logic.san_moves.is_empty():
+		return ""
+	var score := 0.5
+	if game_result == "1-0":
+		score = 1.0 if player_color == "w" else 0.0
+	elif game_result == "0-1":
+		score = 1.0 if player_color == "b" else 0.0
+	var extra := ""
+	if mode == "2p":
+		profile.two_player = int(profile.two_player) + 1
+	elif mode == "online":
+		var key := "w" if score == 1.0 else ("l" if score == 0.0 else "d")
+		profile.online[key] = int(profile.online.get(key, 0)) + 1
+		if score == 1.0:
+			_unlock("online_win")
+	else:
+		profile.games = int(profile.games) + 1
+		var key2 := "wins" if score == 1.0 else ("losses" if score == 0.0 else "draws")
+		profile[key2] = int(profile[key2]) + 1
+		var b := Meta.elo_bucket(_opp_elo())
+		var row: Dictionary = profile.by_elo.get(b, {"w": 0, "d": 0, "l": 0})
+		var k3 := "w" if score == 1.0 else ("l" if score == 0.0 else "d")
+		row[k3] = int(row[k3]) + 1
+		profile.by_elo[b] = row
+		if logic.start_fen == "":
+			var before := int(profile.elo)
+			profile.elo = Meta.elo_update(before, _opp_elo(), score, int(profile.rated))
+			profile.rated = int(profile.rated) + 1
+			var diff := int(profile.elo) - before
+			extra = "[color=#93a3b5]Deine geschätzte Elo: %d (%s%d)[/color]" % [profile.elo, "+" if diff >= 0 else "", diff]
+		if score == 1.0:
+			_unlock("first_win")
+			if _opp_elo() >= 1800:
+				_unlock("beat_1800")
+			if _opp_elo() >= 2200:
+				_unlock("beat_2200")
+			if _opp_elo() >= 3190 and campaign.is_empty():
+				_unlock("beat_max")
+			if (logic.san_moves.size() + 1) / 2 <= 25:
+				_unlock("quick_win")
+			if clock_on:
+				_unlock("clock_win")
+	if score == 1.0 or (mode == "2p" and game_result != "1/2-1/2"):
+		var last: String = logic.san_moves[-1] if not logic.san_moves.is_empty() else ""
+		if last.ends_with("#") and last.length() > 0 and last[0] in "abcdefgh":
+			_unlock("pawn_mate")
+	Meta.save_profile(profile)
+	return extra
+
+func _show_profile() -> void:
+	_clear_menu(900)
+	_menu_title("PROFIL", UI.TEAL)
+	var p := profile
+	var sc := ScrollContainer.new()
+	sc.custom_minimum_size = Vector2(0, 520)
+	sc.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	var v := VBoxContainer.new()
+	v.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	v.add_theme_constant_override("separation", 8)
+	sc.add_child(v)
+	menu_box.add_child(sc)
+	var head := HBoxContainer.new()
+	head.add_theme_constant_override("separation", 30)
+	for kv in [["GESCHÄTZTE ELO", str(p.elo) + ("" if int(p.rated) >= 5 else " ?")], ["PARTIEN GEGEN HELIOS", str(p.games)],
+			["SIEG · REMIS · NIEDERLAGE", "%d · %d · %d" % [p.wins, p.draws, p.losses]], ["RÄTSEL GELÖST", str(p.puzzles)]]:
+		var box := VBoxContainer.new()
+		box.add_child(UI.label(kv[0], 13, UI.MUTED, "mono"))
+		box.add_child(UI.label(kv[1], 30, UI.glow(UI.GOLD, 1.2), "title"))
+		head.add_child(box)
+	v.add_child(head)
+	v.add_child(UI.label("Die Elo wird nur aus Partien von der Grundstellung geschätzt (ab 5 Partien belastbar).", 14, UI.MUTED))
+	v.add_child(UI.header("GEGEN HELIOS NACH STÄRKE", UI.ORANGE))
+	var grid := GridContainer.new()
+	grid.columns = 4
+	grid.add_theme_constant_override("h_separation", 40)
+	for t in ["HELIOS", "SIEGE", "REMIS", "NIEDERLAGEN"]:
+		grid.add_child(UI.label(t, 14, UI.MUTED, "mono"))
+	for b in ["1320+", "1500+", "1800+", "2200+", "2700+", "MAX"]:
+		var r: Dictionary = p.by_elo.get(b, {"w": 0, "d": 0, "l": 0})
+		grid.add_child(UI.label("Elo " + b if b != "MAX" else "volle Stärke", 16, UI.TEXT, "mono"))
+		for k in ["w", "d", "l"]:
+			grid.add_child(UI.label(str(r[k]), 16, UI.GREEN if k == "w" and int(r[k]) > 0 else UI.TEXT, "mono"))
+	v.add_child(grid)
+	var on: Dictionary = p.online
+	v.add_child(UI.label("Online: %d Siege · %d Remis · %d Niederlagen   ·   Zwei Spieler: %d Partien   ·   Rätsel-Serie: %d Tage (Rekord %d)   ·   Kampagne: %d / %d Missionen" % [
+		on.get("w", 0), on.get("d", 0), on.get("l", 0), p.two_player, p.streak, p.best_streak, p.campaign, Meta.CAMPAIGN.size()], 15, UI.MUTED))
+	v.add_child(UI.header("ERFOLGE · %d / %d" % [p.ach.size(), Meta.ACHIEVEMENTS.size()], UI.GOLD))
+	var ag := GridContainer.new()
+	ag.columns = 2
+	ag.add_theme_constant_override("h_separation", 24)
+	ag.add_theme_constant_override("v_separation", 6)
+	for a in Meta.ACHIEVEMENTS:
+		var got: bool = p.ach.has(a[0])
+		var l := UI.label(("✓ " if got else "· ") + a[1] + "  –  " + a[2], 15, UI.GOLD if got else UI.MUTED)
+		l.custom_minimum_size.x = 420
+		l.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		ag.add_child(l)
+	v.add_child(ag)
+	var back := UI.button("ZURÜCK", _show_menu)
+	back.custom_minimum_size = Vector2(180, 48)
+	menu_box.add_child(back)
+	menu_root.visible = true
+
+# ================================================================= daily puzzle
+
+func _show_puzzles() -> void:
+	_clear_menu(760)
+	_menu_title("RÄTSEL DES TAGES", UI.GOLD)
+	var all := Meta.puzzles()
+	if all.is_empty():
+		menu_box.add_child(UI.label("Keine Rätsel gefunden.", 18, UI.RED))
+	else:
+		var solved_today: bool = str(profile.last_daily) == Meta.today()
+		var p: Dictionary = all[Meta.daily_index()]
+		var kind := str(p.kind)
+		var what := "Matt in %s" % kind.substr(4) if kind.begins_with("mate") else "Gewinne Material"
+		menu_box.add_child(UI.label("%s · %s am Zug · Schwierigkeit ca. %d" % [what, "Weiß" if str(p.fen).split(" ")[1] == "w" else "Schwarz", int(p.get("rating", 1200))], 19, UI.TEXT))
+		menu_box.add_child(UI.label(("✓ Heute schon gelöst. " if solved_today else "Jeden Tag ein neues Rätsel – für alle das gleiche. ") +
+			"Serie: %d %s · Rekord: %d · Insgesamt gelöst: %d" % [profile.streak, "Tag" if int(profile.streak) == 1 else "Tage", profile.best_streak, profile.puzzles], 16, UI.GREEN if solved_today else UI.MUTED))
+		var row := HBoxContainer.new()
+		row.add_theme_constant_override("separation", 10)
+		var b1 := UI.button("RÄTSEL DES TAGES", func(): _start_lesson(Meta.puzzle_lesson(Meta.daily_index(), true)), true)
+		b1.custom_minimum_size = Vector2(0, 54)
+		b1.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		row.add_child(b1)
+		var b2 := UI.button("TRAINING: WEITERES RÄTSEL", _random_puzzle)
+		b2.custom_minimum_size = Vector2(0, 54)
+		b2.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		row.add_child(b2)
+		menu_box.add_child(row)
+		menu_box.add_child(UI.label("%d Rätsel im Spiel – erzeugt mit Stockfish aus Computerpartien, jedes mit genau einer Lösung." % all.size(), 14, UI.MUTED))
+	var back := UI.button("ZURÜCK", _show_menu)
+	back.custom_minimum_size = Vector2(180, 48)
+	menu_box.add_child(back)
+	menu_root.visible = true
+
+func _random_puzzle() -> void:
+	var all := Meta.puzzles()
+	if all.is_empty():
+		return
+	# prefer puzzles near the player's level
+	var target := clampi(int(profile.get("elo", 1200)), 900, 1700)
+	var pool := []
+	for i in all.size():
+		if absi(int(all[i].get("rating", 1200)) - target) <= 250 and i != Meta.daily_index():
+			pool.append(i)
+	var idx: int = pool.pick_random() if not pool.is_empty() else randi() % all.size()
+	_start_lesson(Meta.puzzle_lesson(idx, false))
+
+func _puzzle_done(l: Dictionary) -> void:
+	var first_try := lesson_fails == 0
+	if not shot_mode:
+		profile.puzzles = int(profile.puzzles) + 1
+		if l.get("daily", false) and str(profile.last_daily) != Meta.today():
+			var yesterday := Meta.day_number(Meta.today()) - 1
+			var cont: bool = str(profile.last_daily) != "" and Meta.day_number(str(profile.last_daily)) == yesterday
+			profile.streak = int(profile.streak) + 1 if cont else 1
+			profile.best_streak = maxi(int(profile.best_streak), int(profile.streak))
+			profile.last_daily = Meta.today()
+		Meta.save_profile(profile)
+		_unlock("puzzle_1")
+		if int(profile.streak) >= 3:
+			_unlock("streak_3")
+		if int(profile.streak) >= 7:
+			_unlock("streak_7")
+		if int(profile.puzzles) >= 25:
+			_unlock("puzzles_25")
+	_lesson_set(lesson_prefix + "[color=#5fe08a][b]GELÖST![/b][/color]")
+	game_active = false
+	var body := "[b]%s[/b]\n\n%s" % [l.title, "Auf Anhieb gelöst – stark!" if first_try else "Gelöst."]
+	if l.get("daily", false):
+		body += "\n\nSerie: %d %s. Morgen wartet das nächste Rätsel." % [profile.streak, "Tag" if int(profile.streak) == 1 else "Tage"]
+	_modal("RÄTSEL GELÖST", body, UI.GREEN, [["WEITERES RÄTSEL", _random_puzzle], ["RÄTSEL-MENÜ", _show_puzzles], ["MENÜ", _show_menu]])
+
+# ================================================================= campaign
+
+func _campaign_index(id: String) -> int:
+	for i in Meta.CAMPAIGN.size():
+		if Meta.CAMPAIGN[i].id == id:
+			return i
+	return 0
+
+func _show_campaign() -> void:
+	_clear_menu(900)
+	_menu_title("KAMPAGNE GEGEN HELIOS", UI.RED)
+	var done := int(profile.campaign)
+	menu_box.add_child(UI.label("Zehn Missionen. Mit jeder Stufe sinkt die DEFCON-Stufe – und HELIOS wird stärker. Fortschritt: %d / %d" % [done, Meta.CAMPAIGN.size()], 16, UI.MUTED))
+	var cols := {5: UI.TEAL, 4: UI.GREEN, 3: UI.AMBER, 2: UI.ORANGE, 1: UI.RED}
+	for i in Meta.CAMPAIGN.size():
+		var c: Dictionary = Meta.CAMPAIGN[i]
+		var h := HBoxContainer.new()
+		h.add_theme_constant_override("separation", 14)
+		var tag := UI.label("DEFCON %d" % c.defcon, 15, cols[int(c.defcon)], "mono")
+		tag.custom_minimum_size.x = 110
+		h.add_child(tag)
+		var name := UI.label("%d · %s" % [i + 1, c.title], 18, UI.TEXT if i <= done else UI.MUTED)
+		name.custom_minimum_size.x = 250
+		h.add_child(name)
+		var goal := UI.label(Meta.goal_text(str(c.goal)), 14, UI.MUTED)
+		goal.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		goal.clip_text = true
+		h.add_child(goal)
+		var bt: Button
+		if i < done:
+			bt = UI.button("✓ NOCHMAL", func(): _campaign_brief(i))
+		elif i == done:
+			bt = UI.button("SPIELEN", func(): _campaign_brief(i), true)
+		else:
+			bt = UI.button("GESPERRT", func(): pass)
+			bt.disabled = true
+		bt.custom_minimum_size = Vector2(150, 40)
+		h.add_child(bt)
+		menu_box.add_child(h)
+	var back := UI.button("ZURÜCK", _show_menu)
+	back.custom_minimum_size = Vector2(180, 48)
+	menu_box.add_child(back)
+	menu_root.visible = true
+
+func _campaign_brief(i: int) -> void:
+	var c: Dictionary = Meta.CAMPAIGN[i]
+	var strength := "volle Stärke" if int(c.elo) >= 3190 else "Elo %d" % c.elo
+	var tc := "ohne Uhr" if str(c.tc) == "" else "Uhr %s" % c.tc
+	var side: String = {"w": "Weiß", "b": "Schwarz", "r": "Zufall", "": "laut Stellung"}[str(c.side)]
+	var body := "[color=#ffd27a]HELIOS:[/color] %s\n\n[b]ZIEL:[/b] %s\n[color=#93a3b5]HELIOS: %s · %s · Du spielst: %s[/color]" % [c.brief, Meta.goal_text(str(c.goal)), strength, tc, side]
+	_modal("MISSION %d · %s" % [i + 1, str(c.title).to_upper()], body, UI.RED, [["MISSION STARTEN", func():
+		campaign = c
+		mode = "ai"
+		_start_game()], ["ZURÜCK", _show_campaign]])
+
+func _player_moves_made() -> int:
+	var n := 0
+	var t: String = logic.start_fen.split(" ")[1] if logic.start_fen != "" else "w"
+	for i in logic.uci_moves.size():
+		if t == player_color:
+			n += 1
+		t = Logic.other(t)
+	return n
+
+## Objectives that end a mission before the game is over (survive N, mate within N).
+func _campaign_tick() -> bool:
+	if campaign.is_empty() or not game_active or logic.status() != "":
+		return false
+	var goal := str(campaign.goal)
+	var n := int(goal.get_slice(":", 1)) if ":" in goal else 0
+	var made := _player_moves_made()
+	if goal.begins_with("survive") and made >= n and logic.turn == player_color:
+		game_active = false
+		game_result = "campaign"
+		Sfx.play("win")
+		_end_modal("MISSION ERFÜLLT", "", UI.GREEN)
+		return true
+	if goal.begins_with("mate_in") and made >= n and logic.turn != player_color:
+		game_active = false
+		game_result = "campaign"
+		Sfx.play("lose")
+		_end_modal("MISSION GESCHEITERT", "", UI.RED)
+		return true
+	return false
+
+func _campaign_success() -> bool:
+	var goal := str(campaign.goal)
+	var won := (game_result == "1-0" and player_color == "w") or (game_result == "0-1" and player_color == "b")
+	var lost := (game_result == "1-0" and player_color == "b") or (game_result == "0-1" and player_color == "w")
+	if goal == "win":
+		return won
+	if goal == "draw":
+		return not lost
+	if goal.begins_with("survive"):
+		return not lost and (game_result != "campaign" or _player_moves_made() >= int(goal.get_slice(":", 1)))
+	if goal.begins_with("mate_in"):
+		return won and _player_moves_made() <= int(goal.get_slice(":", 1))
+	return false
+
+func _campaign_complete() -> void:
+	if shot_mode:
+		return
+	var idx := _campaign_index(str(campaign.id))
+	if idx + 1 > int(profile.campaign):
+		profile.campaign = idx + 1
+		Meta.save_profile(profile)
+	if int(profile.campaign) >= 4:
+		_unlock("campaign_3")
+	if int(profile.campaign) >= Meta.CAMPAIGN.size():
+		_unlock("campaign_done")
+
+# ================================================================= post-game analysis
+
+func _show_analysis() -> void:
+	if logic.uci_moves.size() < 2:
+		_toast("Für eine Analyse braucht es mindestens zwei Züge.", UI.MUTED)
+		return
+	var g := {"start_fen": logic.start_fen, "moves": logic.uci_moves.duplicate(), "san": logic.san_moves.duplicate(),
+		"player_color": player_color, "mode": mode, "result": game_result}
+	if ana_game.get("moves", []) == g.moves and ana_game.start_fen == g.start_fen and not ana_res.is_empty():
+		_analysis_page()
+		return
+	ana_game = g
+	ana_res = {}
+	if analyzer == null:
+		analyzer = Analysis.new()
+		add_child(analyzer)
+	_clear_menu(760)
+	_menu_title("PARTIE-ANALYSE", UI.TEAL)
+	var lbl := UI.label("Stockfish prüft jede Stellung der Partie …", 18, UI.TEXT)
+	menu_box.add_child(lbl)
+	var bar := UI.bar(UI.TEAL, 16.0)
+	bar.max_value = g.moves.size() + 1
+	menu_box.add_child(bar)
+	var cancel := UI.button("ABBRECHEN", func():
+		analyzer.cancelled = true
+		_show_menu())
+	cancel.custom_minimum_size = Vector2(180, 44)
+	menu_box.add_child(cancel)
+	menu_root.visible = true
+	var cb := func(d: int, t: int):
+		if is_instance_valid(bar):
+			bar.value = d
+		if is_instance_valid(lbl):
+			lbl.text = "Stockfish prüft jede Stellung der Partie … %d / %d" % [d, t]
+	analyzer.progress.connect(cb)
+	var ms := 220 if g.moves.size() < 80 else 140
+	var res: Dictionary = await analyzer.run(g.start_fen, g.moves, ms)
+	analyzer.progress.disconnect(cb)
+	if analyzer.cancelled:
+		return
+	if res.is_empty():
+		_toast("Stockfish nicht gefunden – keine Analyse möglich.", UI.RED)
+		_show_menu()
+		return
+	ana_res = res
+	_analysis_page()
+
+func _ana_mover(i: int) -> String:
+	var first: String = ana_game.start_fen.split(" ")[1] if ana_game.start_fen != "" else "w"
+	return first if i % 2 == 0 else Logic.other(first)
+
+func _ana_move_label(i: int) -> String:
+	var first: String = ana_game.start_fen.split(" ")[1] if ana_game.start_fen != "" else "w"
+	var full := int(ana_game.start_fen.split(" ")[5]) if ana_game.start_fen != "" else 1
+	var offset := 1 if first == "b" else 0
+	var n := full + (i + offset) / 2
+	return ("%d. " % n if _ana_mover(i) == "w" else "%d… " % n) + _de(ana_game.san[i])
+
+func _analysis_page() -> void:
+	_clear_menu(1000)
+	_menu_title("PARTIE-ANALYSE", UI.TEAL)
+	var evals: Array = ana_res.evals
+	var n: int = ana_game.moves.size()
+	var mine: String = ana_game.player_color
+	var both: bool = ana_game.mode == "2p"
+	var counts := {"w": {"Patzer": 0, "Fehler": 0, "Ungenauigkeit": 0}, "b": {"Patzer": 0, "Fehler": 0, "Ungenauigkeit": 0}}
+	var items := []
+	var worst := {"w": [-1, 0], "b": [-1, 0]}
+	for i in n:
+		var who := _ana_mover(i)
+		var c := Analysis.classify(evals, i, who)
+		if c.cat != "":
+			counts[who][c.cat] += 1
+			if both or who == mine:
+				items.append([i, c])
+		if int(c.loss) > int(worst[who][1]):
+			worst[who] = [i, int(c.loss)]
+	# summary
+	var sum := HBoxContainer.new()
+	sum.add_theme_constant_override("separation", 40)
+	for side in ["w", "b"]:
+		var name := ("WEISS" if side == "w" else "SCHWARZ")
+		if not both:
+			name = ("DU" if side == mine else "HELIOS") if ana_game.mode != "online" else ("DU" if side == mine else "GEGNER")
+		var box := VBoxContainer.new()
+		box.add_child(UI.label(name, 15, UI.MUTED, "mono"))
+		box.add_child(UI.label("%d Patzer · %d Fehler · %d Ungenau" % [counts[side].Patzer, counts[side].Fehler, counts[side].Ungenauigkeit], 20,
+			UI.GREEN if counts[side].Patzer == 0 and counts[side].Fehler == 0 else UI.TEXT))
+		sum.add_child(box)
+	menu_box.add_child(sum)
+	# turning point
+	var tp := ""
+	var res: String = ana_game.result
+	var lost := (res == "1-0" and mine == "b") or (res == "0-1" and mine == "w")
+	var won := (res == "1-0" and mine == "w") or (res == "0-1" and mine == "b")
+	if not both and lost and int(worst[mine][0]) >= 0:
+		tp = "Wendepunkt: [b]%s[/b] – hier hast du die Partie verloren." % _ana_move_label(worst[mine][0])
+	elif not both and won and int(worst[Logic.other(mine)][0]) >= 0 and int(worst[Logic.other(mine)][1]) >= 150:
+		tp = "Wendepunkt: [b]%s[/b] – hier hat dein Gegner gepatzt." % _ana_move_label(worst[Logic.other(mine)][0])
+	else:
+		var wi: Array = worst.w if int(worst.w[1]) >= int(worst.b[1]) else worst.b
+		if int(wi[0]) >= 0 and int(wi[1]) >= 150:
+			tp = "Größter Fehler der Partie: [b]%s[/b]." % _ana_move_label(wi[0])
+	if tp != "":
+		var rt := RichTextLabel.new()
+		rt.bbcode_enabled = true
+		rt.fit_content = true
+		rt.add_theme_font_size_override("normal_font_size", 19)
+		rt.add_theme_font_size_override("bold_font_size", 19)
+		rt.text = "[color=#ffd27a]%s[/color]" % tp
+		menu_box.add_child(rt)
+	# evaluation graph
+	var graph := Control.new()
+	graph.custom_minimum_size = Vector2(0, 150)
+	graph.mouse_filter = Control.MOUSE_FILTER_STOP
+	var marks := {}
+	for it in items:
+		marks[int(it[0])] = it[1].cat
+	graph.draw.connect(func():
+		var sz := graph.size
+		graph.draw_rect(Rect2(Vector2.ZERO, sz), Color(0.03, 0.06, 0.1, 0.9))
+		graph.draw_line(Vector2(0, sz.y / 2), Vector2(sz.x, sz.y / 2), Color(1, 1, 1, 0.15), 1.0)
+		var pts := PackedVector2Array()
+		for i in evals.size():
+			var x := sz.x * i / maxf(1.0, evals.size() - 1.0)
+			var y := sz.y / 2 - clampf(float(evals[i]) / 600.0, -1.0, 1.0) * (sz.y / 2 - 6)
+			pts.append(Vector2(x, y))
+		var poly := PackedVector2Array([Vector2(0, sz.y / 2)])
+		poly.append_array(pts)
+		poly.append(Vector2(sz.x, sz.y / 2))
+		if pts.size() >= 2:
+			graph.draw_polyline(pts, UI.TEAL, 2.0, true)
+		for i in marks:
+			var p: Vector2 = pts[i + 1]
+			graph.draw_circle(p, 5.0, UI.RED if marks[i] == "Patzer" else (UI.ORANGE if marks[i] == "Fehler" else UI.AMBER))
+		graph.draw_string(UI.font("mono"), Vector2(6, 16), "WEISS BESSER", HORIZONTAL_ALIGNMENT_LEFT, -1, 12, Color(1, 1, 1, 0.45))
+		graph.draw_string(UI.font("mono"), Vector2(6, sz.y - 6), "SCHWARZ BESSER", HORIZONTAL_ALIGNMENT_LEFT, -1, 12, Color(1, 1, 1, 0.45)))
+	graph.gui_input.connect(func(ev):
+		if ev is InputEventMouseButton and ev.pressed and ev.button_index == MOUSE_BUTTON_LEFT:
+			var i := clampi(int(round(ev.position.x / graph.size.x * (evals.size() - 1))) - 1, 0, n - 1)
+			_review_ply(i))
+	menu_box.add_child(graph)
+	menu_box.add_child(UI.label("Klick auf die Kurve oder einen Zug: das Brett springt zur Stellung und zeigt den besseren Zug.", 14, UI.MUTED))
+	# list of mistakes
+	var sc := ScrollContainer.new()
+	sc.custom_minimum_size = Vector2(0, 230)
+	sc.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	var list := VBoxContainer.new()
+	list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	sc.add_child(list)
+	if items.is_empty():
+		list.add_child(UI.label("Keine nennenswerten Fehler – eine saubere Partie!", 18, UI.GREEN))
+	for it in items:
+		var i: int = it[0]
+		var c: Dictionary = it[1]
+		var mark: String = {"Patzer": "??", "Fehler": "?", "Ungenauigkeit": "?!"}[c.cat]
+		var better := ""
+		var bm = _uci_to_san(i, str(ana_res.best[i]))
+		if bm != "":
+			better = "  ·  besser: " + bm
+		var col: Color = UI.RED if c.cat == "Patzer" else (UI.ORANGE if c.cat == "Fehler" else UI.AMBER)
+		var b := UI.button("%s%s   %s (%+.1f)%s" % [_ana_move_label(i), mark, c.cat, -float(c.loss) / 100.0, better], func(): _review_ply(i))
+		b.alignment = HORIZONTAL_ALIGNMENT_LEFT
+		b.add_theme_color_override("font_color", col)
+		b.custom_minimum_size = Vector2(0, 36)
+		list.add_child(b)
+	menu_box.add_child(sc)
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 10)
+	for spec in [["PGN SPEICHERN", _save_pgn], ["MENÜ", _show_menu]]:
+		var bt := UI.button(spec[0], spec[1])
+		bt.custom_minimum_size = Vector2(200, 46)
+		row.add_child(bt)
+	menu_box.add_child(row)
+	menu_root.visible = true
+	if not shot_mode and ana_game.moves.size() >= 40 and counts[mine].Patzer == 0 and not both:
+		_unlock("clean_game")
+
+## SAN of a UCI move in the position before move i of the analysed game.
+func _uci_to_san(i: int, u: String) -> String:
+	if u == "" or u == "(none)":
+		return ""
+	var lg = Logic.new()
+	if ana_game.start_fen != "":
+		lg.load_fen(ana_game.start_fen)
+	else:
+		lg.reset()
+	for k in i:
+		var m = lg.find_uci(ana_game.moves[k])
+		if m == null:
+			return ""
+		lg.play(m)
+	var bm = lg.find_uci(u)
+	return _de(lg.to_san(bm)) if bm != null else ""
+
+## Puts the board into the position before move i and points at the better move.
+func _review_ply(i: int) -> void:
+	game_id += 1
+	game_active = false
+	engine.cancel()
+	if ana_game.start_fen != "":
+		logic.load_fen(ana_game.start_fen)
+	else:
+		logic.reset()
+	for k in i:
+		logic.play(logic.find_uci(ana_game.moves[k]))
+	_spawn_all()
+	selected = -1
+	targets = []
+	var played = logic.find_uci(ana_game.moves[i])
+	last_move = [played.from, played.to] if played != null else []
+	_refresh_marks()
+	_clear_arrow()
+	var bm = logic.find_uci(str(ana_res.best[i]))
+	if bm != null:
+		_arrow(bm.from, bm.to, Color(0.35, 1.0, 0.55))
+	yaw = 0.0 if ana_game.player_color == "w" else PI
+	menu_root.visible = false
+	if review_card == null:
+		review_card = PanelContainer.new()
+		var st := UI.sb(Color(0.03, 0.05, 0.08, 0.92), UI.LINE, 1, 6, 16.0)
+		st.border_width_top = 3
+		st.border_color = UI.TEAL
+		review_card.add_theme_stylebox_override("panel", st)
+		review_card.anchor_left = 0.5
+		review_card.anchor_right = 0.5
+		review_card.offset_left = -400
+		review_card.offset_right = 360
+		review_card.offset_top = 14
+		hud.add_child(review_card)
+		var v := VBoxContainer.new()
+		v.add_theme_constant_override("separation", 8)
+		review_card.add_child(v)
+		review_text = RichTextLabel.new()
+		review_text.bbcode_enabled = true
+		review_text.fit_content = true
+		review_text.add_theme_font_size_override("normal_font_size", 20)
+		review_text.add_theme_font_size_override("bold_font_size", 20)
+		v.add_child(review_text)
+		var row := HBoxContainer.new()
+		row.alignment = BoxContainer.ALIGNMENT_END
+		row.add_theme_constant_override("separation", 8)
+		for spec in [["◀ ZUG", func(): _review_step(-1)], ["ZUG ▶", func(): _review_step(1)], ["ZURÜCK ZUR ANALYSE", func():
+				review_card.visible = false
+				_clear_arrow()
+				_analysis_page()]]:
+			var bt := UI.button(spec[0], spec[1])
+			bt.custom_minimum_size = Vector2(120, 36)
+			row.add_child(bt)
+		v.add_child(row)
+	review_card.set_meta("ply", i)
+	review_card.visible = true
+	var c := Analysis.classify(ana_res.evals, i, _ana_mover(i))
+	var verdict := "" if c.cat == "" else "  –  [color=#ff6b5b]%s (%+.1f)[/color]" % [c.cat, -float(c.loss) / 100.0]
+	var better := _uci_to_san(i, str(ana_res.best[i]))
+	review_text.text = "[color=#4fd8d0]ZUG %s[/color]\nGespielt: [b]%s[/b]%s\nStockfish empfiehlt: [color=#5fe08a][b]%s[/b][/color] (grüner Pfeil)\n[color=#93a3b5]Bewertung vorher %+.1f · nachher %+.1f (aus Sicht von Weiß)[/color]" % [
+		_ana_move_label(i), _de(ana_game.san[i]), verdict, better if better != "" else "–",
+		float(ana_res.evals[i]) / 100.0, float(ana_res.evals[i + 1]) / 100.0]
+
+func _review_step(d: int) -> void:
+	var i := clampi(int(review_card.get_meta("ply", 0)) + d, 0, ana_game.moves.size() - 1)
+	_review_ply(i)
+
+
+# ================================================================= online lobby & emotes
+
+func _show_lobby() -> void:
+	_clear_menu(860)
+	_menu_title("ÖFFENTLICHE SPIELE", UI.TEAL)
+	menu_box.add_child(UI.label("Offene Spiele anderer Spieler – ein Klick auf BEITRETEN genügt, kein Code nötig.", 17, UI.MUTED))
+	online_status_lbl = UI.label("Verbinde mit der Lobby …", 15, UI.MUTED, "mono")
+	menu_box.add_child(online_status_lbl)
+	var sc := ScrollContainer.new()
+	sc.custom_minimum_size = Vector2(0, 320)
+	sc.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	lobby_box = VBoxContainer.new()
+	lobby_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	lobby_box.add_theme_constant_override("separation", 6)
+	sc.add_child(lobby_box)
+	menu_box.add_child(sc)
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 10)
+	var host := UI.button("EIGENES SPIEL ERÖFFNEN", func():
+		var c: String = ["w", "b"].pick_random()
+		if str(settings.name) == "":
+			settings.name = "OPERATOR-" + Net._rand_str(4)
+		net.host(c, 0, str(settings.clock), true, str(settings.name))
+		_show_online_wait(), true)
+	host.custom_minimum_size = Vector2(280, 46)
+	row.add_child(host)
+	var back := UI.button("ZURÜCK", func():
+		net.stop()
+		_show_online())
+	back.custom_minimum_size = Vector2(170, 46)
+	row.add_child(back)
+	menu_box.add_child(row)
+	menu_root.visible = true
+	_fill_lobby([])
+	net.browse_lobby()
+
+func _fill_lobby(games: Array) -> void:
+	if lobby_box == null or not is_instance_valid(lobby_box):
+		return
+	for c in lobby_box.get_children():
+		c.queue_free()
+	if games.is_empty():
+		lobby_box.add_child(UI.label("Gerade ist kein öffentliches Spiel offen. Eröffne selbst eines – andere sehen es dann hier.", 16, UI.MUTED))
+		return
+	for g in games:
+		var h := HBoxContainer.new()
+		h.add_theme_constant_override("separation", 14)
+		var n := UI.label(str(g.name), 19, UI.TEXT)
+		n.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		h.add_child(n)
+		var you := "du spielst SCHWARZ" if g.host_color == "w" else "du spielst WEISS"
+		h.add_child(UI.label("%s · %s" % [you, "ohne Uhr" if str(g.tc) == "" else "Uhr " + str(g.tc)], 15, UI.MUTED, "mono"))
+		var code: String = g.code
+		var b := UI.button("BEITRETEN", func():
+			var e: String = net.join(code)
+			if e == "":
+				_show_online_wait()
+			else:
+				_toast(e, UI.RED), true)
+		b.custom_minimum_size = Vector2(150, 40)
+		h.add_child(b)
+		lobby_box.add_child(h)
+
+func _send_emote(key: String) -> void:
+	if mode != "online":
+		return
+	emote_seq += 1
+	_net_send({"emote": {"n": emote_seq, "e": key}})
+	_show_emote(key, true)
+
+func _show_emote(key: String, mine: bool) -> void:
+	var txt := key
+	for e in EMOTES:
+		if e[0] == key:
+			txt = e[1]
+	Sfx.play("select", 1.2 if mine else 0.9)
+	_toast(("DU: " if mine else "GEGNER: ") + txt, UI.TEAL if mine else UI.GOLD)
+
+
+# ================================================================= style VEKTOR 1983
+
+const VEC_SOLID := """
+shader_type spatial;
+render_mode unshaded, cull_back;
+uniform vec4 col : source_color;
+uniform float base = 0.04;
+uniform float rim = 1.1;
+void fragment() {
+	float f = pow(1.0 - clamp(dot(NORMAL, VIEW), 0.0, 1.0), 2.2);
+	ALBEDO = col.rgb * (base + f * rim);
+}
+"""
+const VEC_WIRE := """
+shader_type spatial;
+render_mode unshaded, wireframe, cull_disabled;
+uniform vec4 col : source_color;
+uniform float energy = 1.6;
+void fragment() {
+	ALBEDO = col.rgb * energy;
+}
+"""
+const VEC_BOARD := """
+shader_type spatial;
+render_mode unshaded;
+uniform vec4 col : source_color;
+varying vec3 wp;
+void vertex() { wp = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz; }
+void fragment() {
+	vec2 g = wp.xz + vec2(4.0);
+	vec2 cell = floor(g);
+	vec2 d = abs(fract(g) - 0.5);
+	float inside = step(abs(wp.x), 4.02) * step(abs(wp.z), 4.02);
+	float line = smoothstep(0.47, 0.5, max(d.x, d.y)) * inside;
+	float light = mod(cell.x + cell.y, 2.0) * inside;
+	ALBEDO = col.rgb * (0.02 + light * 0.07 + line * 1.4);
+}
+"""
+
+func _vec_mat(kind: String, c: Color, a := 1.0, b := 0.0) -> ShaderMaterial:
+	var key := "%s%s%.2f%.2f" % [kind, c.to_html(), a, b]
+	if _vec_mats.has(key):
+		return _vec_mats[key]
+	var sh := Shader.new()
+	sh.code = {"solid": VEC_SOLID, "wire": VEC_WIRE, "board": VEC_BOARD}[kind]
+	var m := ShaderMaterial.new()
+	m.shader = sh
+	m.set_shader_parameter("col", c)
+	if kind == "solid":
+		m.set_shader_parameter("rim", a)
+		m.set_shader_parameter("base", b)
+	elif kind == "wire":
+		m.set_shader_parameter("energy", a)
+	_vec_mats[key] = m
+	return m
+
+func _vec_team(color: String) -> Color:
+	return Color(0.25, 1.0, 0.45) if color == "w" else Color(1.0, 0.55, 0.12)
+
+func _vector_piece(p: Node3D) -> void:
+	var c := _vec_team(p.color)
+	var solid := _vec_mat("solid", c, 1.1, 0.04).duplicate() as ShaderMaterial
+	solid.next_pass = _vec_mat("wire", c, 1.5)
+	for mi in p.find_children("*", "MeshInstance3D", true, false):
+		(mi as MeshInstance3D).material_override = solid
+
+func _apply_style() -> void:
+	if room_node == null:
+		return
+	var vec: bool = settings.style == "vector"
+	var green := Color(0.2, 0.95, 0.4)
+	for mi in room_node.find_children("*", "MeshInstance3D", true, false):
+		(mi as MeshInstance3D).material_override = _vec_mat("solid", green, 0.22, 0.004) if vec else null
+	for mi in board_node.find_children("*", "MeshInstance3D", true, false):
+		var aabb: AABB = (mi as MeshInstance3D).get_aabb()
+		var flat := aabb.size.y < 0.6 and aabb.size.x > 7.0
+		(mi as MeshInstance3D).material_override = (_vec_mat("board", green) if flat else _vec_mat("solid", green, 0.35, 0.006)) if vec else null
+	if clock3d:
+		for mi in clock3d.find_children("*", "MeshInstance3D", true, false):
+			(mi as MeshInstance3D).material_override = _vec_mat("solid", green, 0.9, 0.03) if vec else null
+	for p in pieces_root.get_children():
+		if vec:
+			_vector_piece(p)
+		else:
+			for mi in p.find_children("*", "MeshInstance3D", true, false):
+				(mi as MeshInstance3D).material_override = null
+	if world_env:
+		if not world_env.has_meta("glow0"):
+			world_env.set_meta("glow0", world_env.glow_intensity)
+		world_env.glow_intensity = 1.25 if vec else float(world_env.get_meta("glow0"))
+
+
+# ================================================================= one-click update
+
+func _update_asset_name() -> String:
+	match OS.get_name():
+		"Windows":
+			return "DEFCON-Gambit-Windows.zip"
+		"macOS":
+			return "DEFCON-Gambit-Mac.zip"
+		"Linux":
+			return "DEFCON-Gambit-Linux.tar.gz"
+	return ""
+
+## Only the exported game can replace itself (not a run from the editor or source).
+func _can_self_update() -> bool:
+	var forced := OS.get_environment("UPDATE_ALLOW_DEV") != ""
+	return (OS.has_feature("template") or forced) and update_assets.has(_update_asset_name())
+
+func _self_update() -> void:
+	var name := _update_asset_name()
+	var url: String = update_assets.get(name, "")
+	if url == "":
+		OS.shell_open(update_url)
+		return
+	var dir := ProjectSettings.globalize_path("user://update")
+	DirAccess.make_dir_recursive_absolute(dir)
+	var file := dir.path_join(name)
+	_clear_menu(700)
+	_menu_title("UPDATE AUF %s" % update_ver, UI.GREEN)
+	var lbl := UI.label("Lade %s …" % name, 18, UI.TEXT)
+	menu_box.add_child(lbl)
+	var bar := UI.bar(UI.GREEN, 16.0)
+	bar.max_value = 100
+	menu_box.add_child(bar)
+	var cancel := UI.button("ABBRECHEN", func():
+		if _upd_http:
+			_upd_http.cancel_request()
+			_upd_http.queue_free()
+			_upd_http = null
+		_show_menu())
+	cancel.custom_minimum_size = Vector2(180, 44)
+	menu_box.add_child(cancel)
+	menu_root.visible = true
+	_upd_http = HTTPRequest.new()
+	_upd_http.download_file = file
+	_upd_http.use_threads = true
+	add_child(_upd_http)
+	var http := _upd_http
+	var tick := Timer.new()
+	tick.wait_time = 0.2
+	tick.autostart = true
+	add_child(tick)
+	tick.timeout.connect(func():
+		if not is_instance_valid(http) or not is_instance_valid(bar):
+			tick.queue_free()
+			return
+		var total := http.get_body_size()
+		var got := http.get_downloaded_bytes()
+		if total > 0:
+			bar.value = 100.0 * got / total
+			lbl.text = "Lade %s … %.0f / %.0f MB" % [name, got / 1048576.0, total / 1048576.0])
+	http.request_completed.connect(func(result: int, code: int, _h, _b):
+		tick.queue_free()
+		if http == _upd_http:
+			_upd_http = null
+		http.queue_free()
+		if result != HTTPRequest.RESULT_SUCCESS or code != 200:
+			_toast("Download fehlgeschlagen (%d/%d). Bitte über die Release-Seite aktualisieren." % [result, code], UI.RED)
+			_show_menu()
+			return
+		lbl.text = "Entpacke und installiere …"
+		await get_tree().process_frame
+		var err: String = await _install_update(file)
+		if err != "":
+			_toast("Update konnte nicht installiert werden: %s" % err, UI.RED)
+			_show_menu())
+	var e := http.request(url)
+	if e != OK:
+		_toast("Download konnte nicht starten.", UI.RED)
+		_show_menu()
+
+## Unpacks the download and hands over to a small script that waits until the game has quit,
+## replaces the old files and starts the new version. Returns "" or an error text.
+func _install_update(archive: String) -> String:
+	var exe := OS.get_executable_path()
+	var pid := OS.get_process_id()
+	var work := ProjectSettings.globalize_path("user://update/new")
+	_rm_tree(work)
+	DirAccess.make_dir_recursive_absolute(work)
+	var script := ""
+	match OS.get_name():
+		"macOS":
+			var app := exe.get_base_dir().get_base_dir().get_base_dir()   # …/DEFCON Gambit.app
+			if not app.ends_with(".app"):
+				return "App-Paket nicht gefunden"
+			if OS.execute("/usr/bin/ditto", ["-x", "-k", archive, work]) != 0:
+				return "Entpacken fehlgeschlagen"
+			var new_app := work.path_join("DEFCON Gambit.app")
+			if not DirAccess.dir_exists_absolute(new_app):
+				return "Neue App nicht im Paket"
+			script = work.get_base_dir().path_join("install.sh")
+			_write_text(script, "#!/bin/sh\nwhile kill -0 %d 2>/dev/null; do sleep 0.3; done\nrm -rf \"%s.old\"\nmv \"%s\" \"%s.old\" && mv \"%s\" \"%s\" && rm -rf \"%s.old\"\nopen \"%s\"\n" % [pid, app, app, app, new_app, app, app, app])
+			OS.create_process("/bin/sh", [script])
+		"Linux":
+			var dir := exe.get_base_dir()
+			if OS.execute("tar", ["-xzf", archive, "-C", work]) != 0:
+				return "Entpacken fehlgeschlagen"
+			var src := work.path_join("DEFCON-Gambit-Linux")
+			script = work.get_base_dir().path_join("install.sh")
+			_write_text(script, "#!/bin/sh\nwhile kill -0 %d 2>/dev/null; do sleep 0.3; done\ncp -rf \"%s/.\" \"%s/\"\nchmod +x \"%s\" \"%s/stockfish/stockfish\"\n\"%s\" &\n" % [pid, src, dir, exe, dir, exe])
+			OS.create_process("/bin/sh", [script])
+		"Windows":
+			var dir := exe.get_base_dir()
+			var zr := ZIPReader.new()
+			if zr.open(archive) != OK:
+				return "Paket beschädigt"
+			for f in zr.get_files():
+				var out := work.path_join(f)
+				if f.ends_with("/"):
+					DirAccess.make_dir_recursive_absolute(out)
+					continue
+				DirAccess.make_dir_recursive_absolute(out.get_base_dir())
+				var fa := FileAccess.open(out, FileAccess.WRITE)
+				if fa == null:
+					return "Schreiben fehlgeschlagen"
+				fa.store_buffer(zr.read_file(f))
+				fa.close()
+			zr.close()
+			var src := work.path_join("DEFCON-Gambit-Windows").replace("/", "\\")
+			var d2 := dir.replace("/", "\\")
+			script = work.get_base_dir().path_join("install.bat")
+			_write_text(script, "@echo off\r\n:wait\r\ntasklist /FI \"PID eq %d\" | find \"%d\" >nul && (ping -n 2 127.0.0.1 >nul & goto wait)\r\nxcopy /E /Y /I /Q \"%s\\*\" \"%s\\\" >nul\r\nstart \"\" \"%s\"\r\n" % [pid, pid, src, d2, exe.replace("/", "\\")])
+			OS.create_process("cmd.exe", ["/c", script.replace("/", "\\")])
+		_:
+			return "System nicht unterstützt"
+	_toast("Update wird installiert – das Spiel startet gleich neu.", UI.GREEN)
+	await get_tree().create_timer(0.8).timeout
+	get_tree().quit()
+	return ""
+
+func _write_text(path: String, text: String) -> void:
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	f.store_string(text)
+	f.close()
+
+func _rm_tree(path: String) -> void:
+	if not DirAccess.dir_exists_absolute(path):
+		return
+	if OS.get_name() != "Windows":
+		OS.execute("rm", ["-rf", path])
+		return
+	var d := DirAccess.open(path)
+	d.include_hidden = true
+	for f in d.get_files():
+		DirAccess.remove_absolute(path.path_join(f))
+	for sub in d.get_directories():
+		_rm_tree(path.path_join(sub))
+	DirAccess.remove_absolute(path)
+
+
+# ================================================================= feature test (--featuretest)
+
+func _ft(ok: bool, what: String) -> void:
+	print(("FT PASS " if ok else "FT FAIL ") + what)
+
+func _feature_test() -> void:
+	await wait(1.0)
+	battle_mode = "off"
+	# 1. menus
+	_show_menu()
+	await wait(0.4)
+	_shot("f01_menu")
+	_show_campaign()
+	await wait(0.3)
+	_shot("f02_campaign")
+	_campaign_brief(1)
+	await wait(0.3)
+	_shot("f03_brief")
+	_show_puzzles()
+	await wait(0.3)
+	_shot("f04_puzzles")
+	_show_profile()
+	await wait(0.3)
+	_shot("f05_profile")
+	# 2. every puzzle is legal and its solution playable
+	var bad := 0
+	for p in Meta.puzzles():
+		var lg = Logic.new()
+		lg.load_fen(p.fen)
+		for u in p.moves:
+			var m = lg.find_uci(u)
+			if m == null:
+				bad += 1
+				break
+			lg.play(m)
+		if str(p.kind).begins_with("mate") and lg.status() != "mate":
+			bad += 1
+	_ft(bad == 0, "puzzles legal (%d puzzles, %d bad)" % [Meta.puzzles().size(), bad])
+	# 3. puzzle flow: play the solution through the lesson machinery
+	var pl := Meta.puzzle_lesson(Meta.daily_index(), true)
+	_start_lesson(pl)
+	await wait(0.6)
+	_shot("f06_puzzle")
+	var t1 := Time.get_ticks_msec()
+	while not lesson.is_empty() and lesson_step < pl.steps.size() and Time.get_ticks_msec() - t1 < 20000:
+		if not busy and logic.turn == player_color:
+			var m = logic.find_uci(pl.steps[lesson_step][0])
+			if m != null and _lesson_check(m):
+				_execute(m)
+		await wait(0.2)
+	await wait(1.5)
+	_ft(modal_root.visible, "puzzle solved -> modal")
+	_shot("f07_puzzle_done")
+	# 4. campaign mission 2 (rook mate) starts from its position against full strength
+	campaign = Meta.CAMPAIGN[1]
+	mode = "ai"
+	_start_game()
+	await wait(0.5)
+	_ft(logic.start_fen == str(campaign.fen) and player_color == "w", "campaign mission start position")
+	_shot("f08_mission")
+	campaign = {}
+	# 5. free game: a few moves, autosave, resume, PGN, analysis
+	mode = "2p"
+	_start_game()
+	for u in ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "g8f6", "f3g5", "d7d5", "e4d5", "f6d5", "g5f7"]:
+		while busy:
+			await wait(0.05)
+		_execute(logic.find_uci(u))
+		await wait(0.1)
+		while busy:
+			await wait(0.05)
+	var sv := Meta.load_game()
+	_ft(int(sv.get("plies", 0)) == 11, "autosave after 11 plies (%s)" % sv.get("plies", "-"))
+	var pgn := _pgn_text()
+	_ft(pgn.contains("6. Nxf7") and pgn.contains("[Result \"*\"]"), "PGN text")
+	print(pgn)
+	game_active = false
+	logic.reset()
+	_spawn_all()
+	_resume_game()
+	await wait(0.5)
+	_ft(logic.uci_moves.size() == 11 and logic.board[53] == "wN", "resume restores the game")
+	_shot("f09_resumed")
+	game_result = "*"
+	_show_analysis()
+	var t0 := Time.get_ticks_msec()
+	while ana_res.is_empty() and Time.get_ticks_msec() - t0 < 30000:
+		await wait(0.2)
+	await wait(0.5)
+	_ft(not ana_res.is_empty() and ana_res.evals.size() == 12, "analysis evaluated 12 positions")
+	_shot("f10_analysis")
+	var worst := 0
+	for i in 11:
+		worst = maxi(worst, int(Analysis.classify(ana_res.evals, i, _ana_mover(i)).loss))
+	print("FT analysis evals: ", ana_res.evals)
+	_review_ply(10)
+	await wait(0.6)
+	_shot("f11_review")
+	# main menu with the resume button (save the game again)
+	review_card.visible = false
+	Meta.save_game({"mode": "2p", "player_color": "w", "moves": logic.uci_moves.duplicate(), "start_fen": logic.start_fen, "plies": logic.uci_moves.size()})
+	_show_menu()
+	await wait(0.4)
+	_shot("f13_menu_resume")
+	menu_root.visible = false
+	# hint arrow
+	mode = "2p"
+	player_color = "w"
+	_start_game()
+	await wait(0.4)
+	for u in ["e2e4", "e7e5", "g1f3", "b8c6"]:
+		_execute(logic.find_uci(u))
+		await wait(0.1)
+		while busy:
+			await wait(0.05)
+	while engine.busy:
+		await wait(0.1)
+	if engine.available:
+		_hint()
+		await wait(3.0)
+		_shot("f14_hint")
+	# campaign: mission briefing in game and MISSION ERFÜLLT
+	campaign = Meta.CAMPAIGN[0]
+	mode = "ai"
+	_start_game()
+	await wait(0.8)
+	_shot("f15_mission_game")
+	game_result = "1-0"
+	_end_modal("SIEG", "", UI.GREEN)
+	await wait(0.5)
+	_shot("f16_mission_ok")
+	modal_root.visible = false
+	campaign = {}
+	# settings with the new rows
+	_show_settings()
+	await wait(0.5)
+	_shot("f18_settings")
+	menu_root.visible = false
+	# emotes (bar shown as in an online game)
+	mode = "2p"
+	_start_game()
+	await wait(0.3)
+	_update_hud()
+	emote_bar.visible = true
+	_show_emote("gut", false)
+	await wait(0.4)
+	_shot("f17_emote")
+	emote_bar.visible = false
+	Meta.clear_game()
+	print("FT DONE")
+	get_tree().quit()

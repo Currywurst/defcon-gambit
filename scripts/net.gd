@@ -10,12 +10,16 @@ extends Node
 ## Topics:  defcon-gambit/v1/<CODE>/host   {"id", "host_color"}
 ##          defcon-gambit/v1/<CODE>/sync   {"id"}            (ask the other side for its state)
 ##          defcon-gambit/v1/<CODE>/w|b    {"id", "game", "moves": [...uci], "clock": {"w","b"} ms,
-##                                          "resign", "flag" (time over), "rematch"}
+##                                          "resign", "flag" (time over), "rematch", "emote"}
+##          defcon-gambit/v1/lobby/<CODE> {"name", "host_color", "tc", "ts"}   open public games
+##          (only on relay 1 or the private server; the relay deletes the entry through the
+##          host's MQTT "last will" if the host disappears without saying goodbye)
 
 signal status_changed(text: String)
 signal opponent_joined(my_color: String)
 signal opponent_state(state: Dictionary)
 signal opponent_presence(online: bool)
+signal lobby_update(games: Array)   ## [{code, name, host_color, tc}]
 
 ## Public relays. The first character of a game code selects one, so both players use the same.
 ## Only chess moves travel through them; nothing personal is sent.
@@ -64,6 +68,11 @@ var _tcp: StreamPeerTCP
 var _tls: StreamPeerTLS
 var _tls_host := ""
 var _use_tls := false
+var listed := false        ## host: game is shown in the public lobby
+var public_name := ""
+var lobby_mode := false    ## only browsing the lobby
+var _lobby := {}           ## code -> entry
+var _lobby_t := 0.0
 
 func _ready() -> void:
 	my_id = _rand_str(12)
@@ -72,22 +81,56 @@ func _ready() -> void:
 # ---------------------------------------------------------------- public API
 
 ## Host: create a new game. Returns the code to share (formatted XXXX-XXXX).
-func host(color: String, first_broker := 0, time_control := "") -> String:
+func host(color: String, first_broker := 0, time_control := "", in_lobby := false, name := "") -> String:
 	stop()
 	role = "host"
 	my_color = color
 	tc = time_control
+	listed = in_lobby
+	public_name = name
 	if use_custom and custom_url != "":
 		_broker = CUSTOM
 		_host_scan = false
 		code = CUSTOM_MARK + _rand_str(7)
 	else:
-		_try_broker = first_broker
-		_host_scan = true
+		_try_broker = 0 if listed else first_broker
+		_host_scan = not listed   # lobby games all live on relay 1
 		_new_code()
 	active = true
 	_open()
 	return pretty(code)
+
+## Lobby: connects to the lobby relay and reports open public games via lobby_update.
+func browse_lobby() -> void:
+	stop()
+	lobby_mode = true
+	role = "lobby"
+	code = ""
+	_lobby.clear()
+	_broker = CUSTOM if use_custom and custom_url != "" else 0
+	_host_scan = false
+	active = true
+	_open()
+
+func lobby_games() -> Array:
+	var out := []
+	var now := Time.get_unix_time_from_system()
+	for c in _lobby:
+		var e: Dictionary = _lobby[c]
+		if absf(now - float(e.get("ts", 0))) < 150.0:
+			out.append({"code": c, "name": str(e.get("name", "?")).substr(0, 24), "host_color": str(e.get("host_color", "w")), "tc": str(e.get("tc", ""))})
+	return out
+
+func _lobby_topic() -> String:
+	return TOPIC_ROOT + "lobby/" + code
+
+func _lobby_publish(open: bool) -> void:
+	if not listed or not connected:
+		return
+	if open:
+		_publish(_lobby_topic(), JSON.stringify({"name": public_name, "host_color": my_color, "tc": tc, "ts": int(Time.get_unix_time_from_system()), "v": 1}), true)
+	else:
+		_publish(_lobby_topic(), "", true)
 
 ## Guest: join with a code typed or pasted by the player. Returns "" or an error text.
 func join(raw: String) -> String:
@@ -127,6 +170,8 @@ func swap_colors() -> void:
 
 ## Leave the game and wipe its retained messages from the relay.
 func stop() -> void:
+	if active and connected and role == "host" and listed:
+		_lobby_publish(false)
 	if active and connected:
 		if role == "host":
 			_publish(_topic("host"), "", true)
@@ -141,6 +186,8 @@ func stop() -> void:
 	_opp_online = false
 	_retry_at = 0.0
 	_rx.clear()
+	lobby_mode = false
+	listed = false
 
 static func normalize(raw: String) -> String:
 	var out := ""
@@ -315,7 +362,16 @@ func _process(delta: float) -> void:
 			if _now() - _last_tx > KEEPALIVE * 0.6:
 				_send(PackedByteArray([0xC0, 0x00]))  # PINGREQ
 			_republish_t += delta
-			if role == "host" and opp_id == "" and _republish_t > 3.0:
+			if listed and role == "host" and opp_id == "":
+				_lobby_t += delta
+				if _lobby_t > 8.0:
+					_lobby_t = 0.0
+					_lobby_publish(true)
+			if role == "lobby":
+				if _republish_t > 5.0:
+					_republish_t = 0.0
+					lobby_update.emit(lobby_games())   # drops stale entries
+			elif role == "host" and opp_id == "" and _republish_t > 3.0:
 				_republish_t = 0.0
 				_announce()
 			elif _republish_t > 10.0:
@@ -341,12 +397,17 @@ func _send_connect() -> void:
 	_sent_connect = true
 	var use_login := _broker == CUSTOM and custom_user != ""
 	var flags := 0x02
+	var will := role == "host" and listed
+	if will:
+		flags |= 0x04 | 0x20   # last will (retained, empty) clears the lobby entry
 	if use_login:
 		flags |= 0x80
 		if custom_pass != "":
 			flags |= 0x40
 	var vh := PackedByteArray([0x00, 0x04]) + "MQTT".to_utf8_buffer() + PackedByteArray([0x04, flags, 0x00, KEEPALIVE])
 	var pl := _mqtt_str("dg-" + my_id)
+	if will:
+		pl += _mqtt_str(_lobby_topic()) + PackedByteArray([0x00, 0x00])
 	if use_login:
 		pl += _mqtt_str(custom_user)
 		if custom_pass != "":
@@ -360,6 +421,12 @@ func _on_connack(rc: int) -> void:
 		return
 	connected = true
 	_connect_started = 0.0
+	if lobby_mode:
+		var lb := PackedByteArray([0x00, 0x01]) + _mqtt_str(TOPIC_ROOT + "lobby/+") + PackedByteArray([0x00])
+		_send(_packet(0x82, lb))
+		status_changed.emit("Lobby verbunden.")
+		lobby_update.emit(lobby_games())
+		return
 	# subscribe to everything under this game
 	var body := PackedByteArray([0x00, 0x01]) + _mqtt_str(TOPIC_ROOT + code + "/#") + PackedByteArray([0x00])
 	_send(_packet(0x82, body))
@@ -367,6 +434,7 @@ func _on_connack(rc: int) -> void:
 	_publish(_topic("sync"), JSON.stringify({"id": my_id, "v": 1}), false)
 	if role == "host":
 		_announce()
+		_lobby_publish(true)
 		status_changed.emit("Warte auf Gegner … Code: %s" % pretty(code))
 	else:
 		status_changed.emit("Verbunden – suche Spiel %s …" % pretty(code))
@@ -377,6 +445,16 @@ func _announce() -> void:
 	_publish(_topic("host"), JSON.stringify({"id": my_id, "host_color": my_color, "tc": tc, "v": 2}), true)
 
 func _on_message(topic: String, payload: PackedByteArray) -> void:
+	if lobby_mode:
+		if topic.begins_with(TOPIC_ROOT + "lobby/"):
+			var lc := topic.get_slice("/", 3)
+			var ld = JSON.parse_string(payload.get_string_from_utf8()) if not payload.is_empty() else null
+			if typeof(ld) == TYPE_DICTIONARY:
+				_lobby[lc] = ld
+			else:
+				_lobby.erase(lc)
+			lobby_update.emit(lobby_games())
+		return
 	if not topic.begins_with(TOPIC_ROOT + code + "/"):
 		return
 	var leaf := topic.get_slice("/", 3)
@@ -412,6 +490,7 @@ func _on_message(topic: String, payload: PackedByteArray) -> void:
 		opp_id = str(d.id)
 		_host_scan = false
 		_last_opp = _now()
+		_lobby_publish(false)
 		status_changed.emit("Gegner ist da!")
 		opponent_joined.emit(my_color)
 	elif str(d.id) != opp_id:

@@ -12,3 +12,8 @@ release/
 assets/codex_clock_run.log
 assets/codex_clock_run2.log
 assets/blender/* 2.blend
+assets/codex_anim2_run.log
+assets/codex_anim2_run2.log
+*.blend1
+assets/.anim2_render/
+assets/verify_anim2_output.txt
